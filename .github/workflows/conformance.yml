@@ -1,0 +1,25 @@
+name: Plugin Conformance & Packaging CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run 5-gate Conformance Harness on all plugins
+        run: python3 scripts/verify_and_pack.py verify
+      - name: Verify deterministic .rmplugin packaging & SHA256SUMS
+        if: matrix.python-version == '3.12'
+        run: |
+          python3 scripts/verify_and_pack.py pack
+          sha256sum -c dist/SHA256SUMS || (cd dist && sha256sum -c SHA256SUMS)

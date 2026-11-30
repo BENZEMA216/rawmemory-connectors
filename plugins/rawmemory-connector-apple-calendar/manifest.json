@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "id": "rawmemory-connector-apple-calendar",
+  "name": "Apple 日历与提醒事项连接器",
+  "version": "0.1.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-apple-calendar",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "支持跨平台标准 .ics 日历文件目录与 macOS 原生 Calendar / Reminders（通过安全超时 JXA 自动化接口），直接激活核心预设的 calendar.local 数据源。",
+  "disclaimer": "本插件为社区维护的只读日历连接器，仅解析用户指定的 .ics 文件或经 macOS Automation 授权后的本地日历日程，不修改或删除任何日历项。",
+  "source_namespace": "calendar.local",
+  "icon": "calendar",
+  "default_privacy": "shareable",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "rfc5545_ics_parser",
+    "macos_calendar_jxa",
+    "macos_reminders_jxa"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "use_apple_calendar_jxa",
+      "type": "boolean",
+      "label": "启用 macOS 日历 App 读取",
+      "description": "通过 macOS 官方 osascript (JXA) 读取近期日历事件（带 12 秒防阻塞超时；首次使用需授权 Automation）。",
+      "default": true,
+      "group": "macOS 原生源"
+    },
+    {
+      "key": "include_reminders",
+      "type": "boolean",
+      "label": "同时读取 Apple 提醒事项",
+      "description": "可选拉取 macOS Reminders 未完成及近期完成事项。",
+      "default": false,
+      "group": "macOS 原生源"
+    },
+    {
+      "key": "ics_dirs",
+      "type": "string_list",
+      "label": "本地 .ics 日历目录",
+      "description": "除了默认扫描 {data_dir}/inbox/calendar 外，还可添加任意存放 .ics 导出的目录。",
+      "default": [],
+      "group": "本地文件源"
+    },
+    {
+      "key": "days_back",
+      "type": "string",
+      "label": "回溯天数",
+      "description": "向前同步多少天内的日程（默认 30 天）。",
+      "default": "30",
+      "group": "时间窗口"
+    },
+    {
+      "key": "days_ahead",
+      "type": "string",
+      "label": "前瞻天数",
+      "description": "向后同步未来多少天内的日程（默认 14 天）。",
+      "default": "14",
+      "group": "时间窗口"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步日历与提醒",
+      "description": "读取 .ics 文件夹与 macOS 本地日历事件并幂等写入 Raw Memory。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

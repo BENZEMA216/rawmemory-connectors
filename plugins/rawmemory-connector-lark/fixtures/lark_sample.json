@@ -1,0 +1,30 @@
+{
+  "calendar": [
+    {
+      "event_id": "evt_demo_weekly_sync_001",
+      "summary": "Platform Architecture Weekly Sync",
+      "description": "Review plugin conformance harness and Q2 roadmap milestones.",
+      "start_time": "2026-06-15T10:00:00+08:00",
+      "end_time": "2026-06-15T11:00:00+08:00",
+      "status": "confirmed"
+    }
+  ],
+  "tasks": [
+    {
+      "guid": "task_demo_001",
+      "summary": "Finalize community plugin SDK specification",
+      "description": "Ensure Python 3.9+ stdlib compatibility and deterministic source_id.",
+      "due": "2026-06-18T18:00:00+08:00",
+      "completed_at": ""
+    }
+  ],
+  "docs": [
+    {
+      "token": "docx_demo_001",
+      "title": "Connector Conformance Design Doc",
+      "doc_type": "docx",
+      "edit_time": "2026-06-14T16:30:00+08:00",
+      "url": "https://example.invalid/docx/docx_demo_001"
+    }
+  ]
+}

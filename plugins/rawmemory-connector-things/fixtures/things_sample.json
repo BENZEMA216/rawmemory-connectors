@@ -1,0 +1,26 @@
+[
+  {
+    "id": "THINGS-DEMO-001",
+    "name": "Ship v0.1.0 community connectors release",
+    "notes": "Verify all 6 plugins pass 2-pass idempotency conformance checks.",
+    "status": "open",
+    "list": "Today",
+    "project": "Raw Memory Ecosystem",
+    "area": "Engineering",
+    "tags": ["release", "plugins"],
+    "created_at": "2026-06-14T09:00:00Z",
+    "due_date": "2026-06-16T18:00:00Z"
+  },
+  {
+    "id": "THINGS-DEMO-002",
+    "name": "Audit fail-closed local_only privacy rules",
+    "notes": "Confirm email and IM plugins never emit shareable events by default.",
+    "status": "completed",
+    "list": "Logbook",
+    "project": "Raw Memory Ecosystem",
+    "area": "Security",
+    "tags": ["privacy", "security"],
+    "created_at": "2026-06-12T10:00:00Z",
+    "completed_at": "2026-06-14T15:30:00Z"
+  }
+]

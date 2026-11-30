@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "id": "rawmemory-connector-things",
+  "name": "Things 3 任务连接器",
+  "version": "0.1.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-things",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "同步 macOS Things 3 的待办事项、项目、区域与标签（支持官方 AppleScript/JXA 接口、本地 JSON 投放目录与可选只读 SQLite 副本），零写锁冲突。",
+  "disclaimer": "本插件为社区维护的只读连接器，仅通过 macOS 官方自动化接口或用户显式配置的只读数据库路径读取任务，不修改 Things 数据，与 Cultured Code 无官方关联。",
+  "source_namespace": "tasks.things",
+  "icon": "tasks",
+  "default_privacy": "shareable",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "things_jxa_read",
+    "things_sqlite_readonly_copy",
+    "things_json_inbox"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "use_jxa",
+      "type": "boolean",
+      "label": "启用 Things 3 官方自动化接口 (JXA)",
+      "description": "在 macOS 上通过 osascript 只读拉取 Today / Inbox / Anytime / Upcoming 待办（带 12 秒超时，不阻塞）。",
+      "default": true,
+      "group": "采集方式"
+    },
+    {
+      "key": "include_completed",
+      "type": "boolean",
+      "label": "包含近期已完成事项",
+      "description": "同时同步 Logbook 中近期已完成的任务。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sqlite_db_path",
+      "type": "string",
+      "label": "可选：Things SQLite 数据库绝对路径",
+      "description": "留空时不主动扫描 Group Containers（避免触发 macOS TCC 弹窗）；若已授予磁盘权限可手动填入 main.sqlite 路径以极速只读副本同步。",
+      "default": "",
+      "group": "高级选项"
+    },
+    {
+      "key": "max_tasks",
+      "type": "string",
+      "label": "单次最大同步任务数",
+      "description": "默认 300 条。",
+      "default": "300",
+      "group": "性能控制"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步 Things 3 任务",
+      "description": "读取 Things 3 待办与项目并幂等写入 Raw Memory。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

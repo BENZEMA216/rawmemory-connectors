@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "id": "rawmemory-connector-obsidian",
+  "name": "Obsidian 笔记连接器",
+  "version": "0.1.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-obsidian",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "自动发现并增量同步本地 Obsidian Vault Markdown 笔记，解析 YAML Frontmatter、#标签、[[双向链接]] 与 H1 标题，直接激活核心预设的 notes.obsidian 数据源。",
+  "disclaimer": "本插件为社区维护的只读本地文件连接器，仅读取用户本机磁盘上的 Markdown 文件，不修改任何 Vault 内容，与 Obsidian 官方无从属关系。",
+  "source_namespace": "notes.obsidian",
+  "icon": "doc",
+  "default_privacy": "shareable",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "auto_discover_vaults",
+    "frontmatter_tags_wikilinks",
+    "incremental_hash_sync"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "vault_paths",
+      "type": "string_list",
+      "label": "额外 Vault 路径（可选）",
+      "description": "留空则自动从 Obsidian 本地配置发现全部 Vault；也可手动指定一个或多个绝对路径。",
+      "default": [],
+      "group": "Vault 范围"
+    },
+    {
+      "key": "exclude_folders",
+      "type": "string_list",
+      "label": "忽略目录名",
+      "description": "跳过不需要索引的内部目录或模板目录。",
+      "default": [
+        ".obsidian",
+        ".trash",
+        ".git",
+        "templates",
+        "Templates"
+      ],
+      "group": "Vault 范围"
+    },
+    {
+      "key": "max_files",
+      "type": "string",
+      "label": "单次最大同步笔记数",
+      "description": "防止超大仓库首次导入过慢，默认按最近修改时间优先同步前 500 篇。",
+      "default": "500",
+      "group": "性能控制"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步 Obsidian Vault",
+      "description": "扫描本地 Obsidian Vault 的 Markdown 笔记并幂等推送到 Raw Memory。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

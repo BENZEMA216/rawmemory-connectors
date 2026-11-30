@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "id": "rawmemory-connector-github",
+  "name": "GitHub 开发活动连接器",
+  "version": "0.1.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-github",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "复用本机已登录的官方 gh CLI，只读同步本人参与的 Pull Requests、Issues 与 Starred 仓库到 dev.github，零硬编码 Token。",
+  "disclaimer": "本插件为社区维护的只读连接器，仅通过用户自行登录的官方 GitHub CLI (`gh`) 读取公开与用户已授权数据，不保存任何 PAT 或密钥，与 GitHub Inc. 无官方关联。",
+  "source_namespace": "dev.github",
+  "icon": "code",
+  "default_privacy": "shareable",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "github_pull_requests",
+    "github_issues",
+    "github_starred_repos"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "sync_prs",
+      "type": "boolean",
+      "label": "同步 Pull Requests",
+      "description": "同步本人发起或参与的近期 PR。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_issues",
+      "type": "boolean",
+      "label": "同步 Issues",
+      "description": "同步本人创建的近期 Issues。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_stars",
+      "type": "boolean",
+      "label": "同步 Star 仓库",
+      "description": "同步近期 Star 的开源项目与简介。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "limit_per_kind",
+      "type": "string",
+      "label": "每类最大拉取数",
+      "description": "每类活动单次拉取条数上限（默认 30，最大 100）。",
+      "default": "30",
+      "group": "性能控制"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步 GitHub 活动",
+      "description": "调用本机 gh CLI 增量同步 PR、Issue 与 Starred 仓库。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

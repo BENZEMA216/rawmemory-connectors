@@ -1,0 +1,45 @@
+{
+  "prs": [
+    {
+      "number": 42,
+      "title": "feat(plugins): add sandboxed conformance harness",
+      "body": "Introduces automated 2-pass idempotency verification for community connectors.",
+      "state": "merged",
+      "url": "https://github.com/example-org/example-repo/pull/42",
+      "updatedAt": "2026-06-15T09:15:00Z",
+      "repository": {
+        "nameWithOwner": "example-org/example-repo"
+      },
+      "labels": [
+        { "name": "enhancement" },
+        { "name": "plugins" }
+      ]
+    }
+  ],
+  "issues": [
+    {
+      "number": 108,
+      "title": "Document raw_stream reader UI conventions",
+      "body": "Provide clear examples for non-IM connector rendering and evidence promotion.",
+      "state": "open",
+      "url": "https://github.com/example-org/example-repo/issues/108",
+      "updatedAt": "2026-06-14T14:20:00Z",
+      "repository": {
+        "nameWithOwner": "example-org/example-repo"
+      },
+      "labels": [
+        { "name": "documentation" }
+      ]
+    }
+  ],
+  "stars": [
+    {
+      "full_name": "example-org/local-first-sdk",
+      "description": "Zero-dependency Python stdlib toolkit for local-first desktop plugins.",
+      "html_url": "https://github.com/example-org/local-first-sdk",
+      "language": "Python",
+      "topics": ["local-first", "plugins"],
+      "pushed_at": "2026-06-10T08:00:00Z"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+From: Platform Team <platform@example.invalid>
+To: Maintainer <maintainer@example.invalid>
+Subject: [RFC] Raw Memory Connector Conformance v1
+Date: Mon, 15 Jun 2026 10:30:00 +0000
+Message-ID: <fixture-mail-001@example.invalid>
+DKIM-Signature: v=1; a=rsa-sha256; d=example.invalid; s=sel; b=FAKE_SIGNATURE_SHOULD_BE_STRIPPED
+Authentication-Results: mx.example.invalid; dkim=pass; spf=pass
+Received: from relay.example.invalid (192.0.2.10) by mx.example.invalid; Mon, 15 Jun 2026 10:30:00 +0000
+Content-Type: text/plain; charset="utf-8"
+
+Hi team,
+
+Reminder that all community email connectors must default to local_only privacy
+and strip sensitive transport/authentication headers prior to local ingestion.
+
+Best,
+Platform Team

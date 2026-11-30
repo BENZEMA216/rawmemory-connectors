@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "id": "rawmemory-connector-mail",
+  "name": "本地邮件归档连接器 (.eml / .mbox / Apple Mail)",
+  "version": "0.1.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-mail",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "严格 Fail-Closed (local_only) 邮件连接器：解析本地 .eml/.mbox 邮件归档与可选 Apple Mail (.emlx)，自动剥离 DKIM/Received 鉴权路由头，直接激活核心预设的 email.local 数据源。",
+  "disclaimer": "本插件为社区维护的只读本地邮件解析连接器，所有邮件默认强制 local_only 不出本机、不会自动暴露给外部 AI Agent；不会上传或修改原始邮件文件。",
+  "source_namespace": "email.local",
+  "icon": "mail",
+  "default_privacy": "local_only",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "rfc5322_eml_parser",
+    "mbox_archive_parser",
+    "auth_header_stripping",
+    "optional_apple_mail_emlx"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "mail_dirs",
+      "type": "string_list",
+      "label": "本地 .eml / .mbox 邮件目录",
+      "description": "除默认扫描 {data_dir}/inbox/mail 外，可添加任意导出邮件目录（零系统权限弹窗）。",
+      "default": [],
+      "group": "本地归档源"
+    },
+    {
+      "key": "read_apple_mail_emlx",
+      "type": "boolean",
+      "label": "启用 Apple Mail 本地信箱读取 (可选)",
+      "description": "开启后尝试只读扫描 ~/Library/Mail（需在 macOS 授予完全磁盘访问权限；默认关闭以避免系统弹窗阻塞）。",
+      "default": false,
+      "group": "Apple Mail"
+    },
+    {
+      "key": "max_messages",
+      "type": "string",
+      "label": "单次最大同步邮件数",
+      "description": "默认按最近时间同步最多 200 封邮件。",
+      "default": "200",
+      "group": "性能控制"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步本地邮件",
+      "description": "解析 .eml/.mbox（及可选 Apple Mail）并以严格 local_only 写入 Raw Memory。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

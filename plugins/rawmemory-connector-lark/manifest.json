@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "id": "rawmemory-connector-lark",
+  "name": "飞书 / Lark 工作流连接器",
+  "version": "0.1.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-lark",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "复用本机已授权的官方 lark-cli，只读增量同步飞书日程、分配给我的待办任务与近期编辑云文档元数据；默认严格 local_only，零硬编码凭据。",
+  "disclaimer": "本插件为社区维护的独立连接器，仅通过用户自行登录的官方 lark-cli 只读拉取本人可见数据，不存储任何 Token 或密码，与飞书 / ByteDance 无官方关联。",
+  "source_namespace": "im.lark",
+  "icon": "chat",
+  "default_privacy": "local_only",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "lark_calendar_agenda",
+    "lark_my_tasks",
+    "lark_recent_docs"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "sync_calendar",
+      "type": "boolean",
+      "label": "同步飞书日程",
+      "description": "拉取近期飞书日历议程（calendar +agenda）。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_tasks",
+      "type": "boolean",
+      "label": "同步飞书任务",
+      "description": "拉取分配给我的飞书任务（task +get-my-tasks）。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_docs",
+      "type": "boolean",
+      "label": "同步近期编辑云文档",
+      "description": "拉取近期编辑的飞书文档 / Wiki / 表格元数据（drive +search）。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "days_back",
+      "type": "string",
+      "label": "回溯天数",
+      "description": "日程与近期文档默认回溯窗口（天）。",
+      "default": "14",
+      "group": "时间窗口"
+    },
+    {
+      "key": "days_ahead",
+      "type": "string",
+      "label": "日程前瞻天数",
+      "description": "同步未来多少天内的飞书日程。",
+      "default": "7",
+      "group": "时间窗口"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步飞书工作流",
+      "description": "通过官方 lark-cli 拉取日程、任务与文档并写入本地 Raw Memory（默认 local_only）。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}
