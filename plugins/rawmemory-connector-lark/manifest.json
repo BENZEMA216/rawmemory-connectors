@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "rawmemory-connector-lark",
   "name": "飞书 / Lark 工作流连接器",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-lark",

@@ -170,6 +170,22 @@ def build_doc_events(rt: PluginRuntime, items: List[Dict[str, Any]]) -> List[Dic
     return out
 
 
+def _classify_cli_error(rc: int, stdout: str, stderr: str) -> str:
+    """Return a clean, PII-free error classification from lark-cli output."""
+    combined = f"{stderr}\n{stdout}"
+    parsed = _parse_cli_json(combined)
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            etype = str(err.get("type") or "").strip().lower()
+            emsg = str(err.get("message") or "").strip().lower()
+            if etype == "authentication" or "need_user_authorization" in emsg or "unauthorized" in emsg:
+                return "auth_required"
+            if etype:
+                return f"error:{etype}(rc={rc})"
+    return f"rc={rc}"
+
+
 def main() -> int:
     rt = PluginRuntime(PLUGIN_ID, SOURCE_NS, DEFAULT_PRIVACY)
     cfg = rt.load_config(
@@ -213,6 +229,8 @@ def main() -> int:
     end_iso = (now_utc + timedelta(days=days_ahead)).strftime("%Y-%m-%dT23:59:59Z")
 
     counts = {"calendar": 0, "tasks": 0, "docs": 0}
+    auth_needed = False
+
     if bool(cfg.get("sync_calendar", True)):
         rc, out, err = run_cmd_safe(
             ["lark-cli", "calendar", "+agenda", "--as", "user", "--start", start_iso, "--end", end_iso, "--format", "json"],
@@ -224,9 +242,13 @@ def main() -> int:
             events.extend(cal_evs)
             counts["calendar"] = len(cal_evs)
         else:
-            notes.append(f"calendar_skipped(rc={rc})")
+            reason = _classify_cli_error(rc, out, err)
+            if reason == "auth_required":
+                auth_needed = True
+            else:
+                notes.append(f"calendar_skipped({reason})")
 
-    if bool(cfg.get("sync_tasks", True)):
+    if bool(cfg.get("sync_tasks", True)) and not auth_needed:
         rc, out, err = run_cmd_safe(
             ["lark-cli", "task", "+get-my-tasks", "--as", "user", "--page-limit", "40", "--format", "json"],
             timeout_s=15.0,
@@ -237,9 +259,13 @@ def main() -> int:
             events.extend(task_evs)
             counts["tasks"] = len(task_evs)
         else:
-            notes.append(f"tasks_skipped(rc={rc})")
+            reason = _classify_cli_error(rc, out, err)
+            if reason == "auth_required":
+                auth_needed = True
+            else:
+                notes.append(f"tasks_skipped({reason})")
 
-    if bool(cfg.get("sync_docs", True)):
+    if bool(cfg.get("sync_docs", True)) and not auth_needed:
         rc, out, err = run_cmd_safe(
             [
                 "lark-cli",
@@ -264,11 +290,23 @@ def main() -> int:
             events.extend(doc_evs)
             counts["docs"] = len(doc_evs)
         else:
-            notes.append(f"docs_skipped(rc={rc})")
+            reason = _classify_cli_error(rc, out, err)
+            if reason == "auth_required":
+                auth_needed = True
+            else:
+                notes.append(f"docs_skipped({reason})")
+
+    if auth_needed:
+        notes.insert(0, "飞书用户态未授权或已过期，请在终端执行 `lark-cli auth login` 完成授权后重试。")
 
     ingest = rt.post_events(events)
     rt.save_checkpoint({"last_sync_ms": now_ms(), "counts": counts})
-    rt.emit_summary(status="ok", ingest=ingest, notes=notes, extra={"counts": counts})
+    rt.emit_summary(
+        status="auth_required" if (auth_needed and not events) else "ok",
+        ingest=ingest,
+        notes=notes,
+        extra={"counts": counts},
+    )
     return 0
 
 

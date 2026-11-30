@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "rawmemory-connector-obsidian",
   "name": "Obsidian 笔记连接器",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-obsidian",
