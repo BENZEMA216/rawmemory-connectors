@@ -127,6 +127,18 @@ def parse_frontmatter(raw_text: str) -> Tuple[Dict[str, Any], str]:
     return meta, body
 
 
+SF_DATALESS = 0x40000000  # macOS APFS / FileProvider cloud-evicted placeholder
+
+
+def is_cloud_dataless(st: os.stat_result) -> bool:
+    """Detect macOS iCloud / FileProvider evicted placeholder files whose read blocks."""
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    if st.st_size > 0 and getattr(st, "st_blocks", 1) == 0:
+        return True
+    return False
+
+
 def scan_vault_notes_direct(
     vault_dir: Path,
     exclude_folders: set,
@@ -148,7 +160,7 @@ def scan_vault_notes_direct(
                 st = full.stat()
             except OSError:
                 continue
-            if st.st_size == 0 or st.st_size > 2 * 1024 * 1024:
+            if st.st_size == 0 or st.st_size > 2 * 1024 * 1024 or is_cloud_dataless(st):
                 continue
             rel = full.relative_to(vault_dir).as_posix()
             collected.append((st.st_mtime, rel))
@@ -190,6 +202,8 @@ def scan_vault_isolated(
 def build_note_event(rt: PluginRuntime, mtime: float, vault_name: str, vault_dir: Path, rel: str) -> Optional[Dict[str, Any]]:
     md_path = vault_dir / rel
     try:
+        if is_cloud_dataless(md_path.stat()):
+            return None
         raw_text = md_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None

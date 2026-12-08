@@ -98,6 +98,10 @@ def query_things_sqlite(db_path: Path, include_completed: bool, max_tasks: int) 
         with tempfile.TemporaryDirectory(prefix="rm_things_ro_") as td:
             cp = Path(td) / "things.sqlite"
             shutil.copy2(str(db_path), str(cp))
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.is_file():
+                    shutil.copy2(str(sidecar), f"{cp}{suffix}")
             conn = sqlite3.connect(f"file:{cp}?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
             areas = {r["uuid"]: r["title"] for r in conn.execute("SELECT uuid, title FROM TMArea").fetchall()}

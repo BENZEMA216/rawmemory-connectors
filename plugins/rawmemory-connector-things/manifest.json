@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "rawmemory-connector-things",
   "name": "Things 3 任务连接器",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-things",
