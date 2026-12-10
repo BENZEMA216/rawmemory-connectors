@@ -7,6 +7,7 @@ sync-sdk:
 
 verify: sync-sdk
 	python3 scripts/verify_and_pack.py verify
+	python3 -m unittest discover -s tests -v
 
 verify-core: sync-sdk
 	@for d in plugins/*; do \

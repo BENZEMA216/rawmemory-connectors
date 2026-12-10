@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "rawmemory-connector-github",
   "name": "GitHub 开发活动连接器",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-github",
@@ -12,13 +12,19 @@
   "source_namespace": "dev.github",
   "icon": "code",
   "default_privacy": "shareable",
+  "consumption_mode": "hybrid",
+  "default_ttl_hours": 336,
   "ui_views": [
     "raw_stream"
   ],
   "capabilities": [
     "github_pull_requests",
+    "github_reviewed_prs",
     "github_issues",
-    "github_starred_repos"
+    "github_discussions",
+    "github_starred_repos",
+    "content_hash_updates",
+    "ttl_live_state"
   ],
   "platforms": [
     "darwin",

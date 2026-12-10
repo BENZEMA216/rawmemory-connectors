@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "rawmemory-connector-obsidian",
   "name": "Obsidian 笔记连接器",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-obsidian",
@@ -12,13 +12,16 @@
   "source_namespace": "notes.obsidian",
   "icon": "doc",
   "default_privacy": "shareable",
+  "consumption_mode": "narrative",
   "ui_views": [
     "raw_stream"
   ],
   "capabilities": [
     "auto_discover_vaults",
     "frontmatter_tags_wikilinks",
-    "incremental_hash_sync"
+    "incremental_hash_sync",
+    "content_hash_updates",
+    "noise_filter"
   ],
   "platforms": [
     "darwin",

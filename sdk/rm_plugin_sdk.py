@@ -7,8 +7,14 @@ Design guarantees:
   - Python 3.9+ stdlib only (works with macOS system `/usr/bin/python3`)
   - Atomic JSON checkpoint writes (`tmp` + `fsync` + `os.replace`)
   - Safe config loading from `RAW_MEMORY_PLUGIN_CONFIG` with defaults
+  - Respects user plugin-level privacy overrides (`RAW_MEMORY_PLUGIN_PRIVACY` /
+    `config.default_privacy_override`) while keeping fail-closed `local_only`
+    defaults when no explicit override is set
   - Automatic conformance fixture mode detection (`RAW_MEMORY_CONFORMANCE_FIXTURE=1`)
-  - Deterministic SHA-256 helpers for stable `provenance.source_id` / `source_hash`
+  - Deterministic SHA-256 helpers for stable `provenance.source_id`, `source_hash`,
+    and v2 `provenance.content_hash` (3-pass update contract)
+  - Pre-ingest noise filter (`is_low_signal_empty`) and v2 context hints
+    (`valid_until`, `signal_hint`, `project_hint`)
   - Chunked HTTP POST to `{RAW_MEMORY_WORKBENCH_URL}/api/v2/events/batch`
 """
 
@@ -17,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -25,6 +32,125 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+ALLOWED_PRIVACY_TIERS = frozenset({"local_only", "redacted", "shareable"})
+VALID_SIGNAL_HINTS = frozenset({"high", "normal", "low"})
+
+_TEMPLATE_TOKEN_RE = re.compile(r"\{\{.*?\}\}|<%.*?%>|\[\[?\s*\]?\]", re.DOTALL)
+_EMPTY_CHECKBOX_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s*(?:\[[ xX]?\]\s*)?$")
+_HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s*(.*)$")
+_DIVIDER_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_PLACEHOLDER_WORDS = frozenset(
+    {
+        "todo",
+        "tbd",
+        "wip",
+        "draft",
+        "untitled",
+        "template",
+        "placeholder",
+        "none",
+        "n/a",
+        "na",
+        "null",
+        "empty",
+        "test",
+        "待办",
+        "草稿",
+        "未命名",
+        "模板",
+        "空白",
+        "占位",
+        "无",
+        "暂无",
+    }
+)
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:untitled(?:\s*\d+)?|new\s+(?:note|file|doc|draft)(?:\s*\d+)?|draft(?:\s*\d+)?|"
+    r"template(?:\s*\d+)?|未命名(?:\s*\d+)?|新建笔记(?:\s*\d+)?|新建文档(?:\s*\d+)?|\d{4}-\d{2}-\d{2})$",
+    re.IGNORECASE,
+)
+
+
+def compute_content_hash(
+    title: str,
+    body_text: str,
+    t_start: Optional[int] = None,
+    t_end: Optional[int] = None,
+    extra: Optional[Any] = None,
+) -> str:
+    """Compute a deterministic 16-hex-char SHA-256 content fingerprint for v2 updates."""
+    payload: Dict[str, Any] = {
+        "title": (title or "").strip(),
+        "body": (body_text or "").strip(),
+        "t_start": int(t_start) if t_start is not None else None,
+        "t_end": int(t_end) if t_end is not None else None,
+    }
+    if extra is not None:
+        payload["extra"] = extra
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _effective_signal_weight(text: str) -> int:
+    cjk = len(_CJK_CHAR_RE.findall(text))
+    alnum = len(_ASCII_ALNUM_RE.findall(text))
+    return cjk * 2 + alnum
+
+
+def is_low_signal_empty(title: str, body_text: str) -> bool:
+    """Return True when a note/file is blank, placeholder-only, or an unfilled template."""
+    clean_title = (title or "").strip()
+    clean_body = (body_text or "").strip()
+    if not clean_title and not clean_body:
+        return True
+
+    stripped_body = _TEMPLATE_TOKEN_RE.sub(" ", clean_body)
+    if not stripped_body.strip():
+        return True
+
+    norm_title = re.sub(r"\s+", " ", clean_title).strip().lower()
+    content_lines: List[str] = []
+    for raw_line in stripped_body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _DIVIDER_RE.match(line) or _EMPTY_CHECKBOX_RE.match(line):
+            continue
+        if _HEADING_LINE_RE.match(line):
+            continue
+        cleaned_line = re.sub(
+            r"^(?:>+\s*|[-*+]\s+(?:\[[ xX]?\]\s*)?|\d+\.\s+)",
+            "",
+            line,
+        ).strip()
+        if not cleaned_line:
+            continue
+        low_line = re.sub(r"\s+", " ", cleaned_line).lower().strip(" .,:;!?-_`~*")
+        if not low_line or low_line in _PLACEHOLDER_WORDS:
+            continue
+        if norm_title and low_line == norm_title:
+            continue
+        content_lines.append(cleaned_line)
+
+    if not content_lines:
+        return True
+
+    combined = " ".join(content_lines)
+    weight = _effective_signal_weight(combined)
+    if weight < 6:
+        return True
+    if _PLACEHOLDER_TITLE_RE.match(clean_title) and weight < 12:
+        return True
+    return False
 
 
 class PluginRuntime:
@@ -54,6 +180,36 @@ class PluginRuntime:
         }
         raw_fixture = os.environ.get("RAW_MEMORY_FIXTURE_DIR", "").strip()
         self.fixture_dir = Path(raw_fixture).expanduser() if raw_fixture else (self.plugin_dir / "fixtures")
+        self.privacy_override: Optional[str] = self._resolve_privacy_override()
+
+    def _resolve_privacy_override(self, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """Resolve explicit user privacy override from Workbench env or plugin config."""
+        env_val = os.environ.get("RAW_MEMORY_PLUGIN_PRIVACY", "").strip().lower()
+        if env_val in ALLOWED_PRIVACY_TIERS:
+            return env_val
+        if isinstance(cfg, dict):
+            cfg_val = str(cfg.get("default_privacy_override") or "").strip().lower()
+            if cfg_val in ALLOWED_PRIVACY_TIERS:
+                return cfg_val
+        if self.config_path.is_file():
+            try:
+                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    cfg_val = str(raw.get("default_privacy_override") or "").strip().lower()
+                    if cfg_val in ALLOWED_PRIVACY_TIERS:
+                        return cfg_val
+            except (OSError, ValueError):
+                pass
+        return None
+
+    @property
+    def effective_privacy(self) -> str:
+        """Return effective privacy tier honoring explicit user override or fail-closed default."""
+        if self.privacy_override in ALLOWED_PRIVACY_TIERS:
+            return self.privacy_override
+        if self.default_privacy in ALLOWED_PRIVACY_TIERS:
+            return self.default_privacy
+        return "local_only"
 
     def load_config(self, defaults: Dict[str, Any]) -> Dict[str, Any]:
         """Load user plugin config merged on top of safe defaults."""
@@ -67,6 +223,7 @@ class PluginRuntime:
                             merged[k] = v
             except (OSError, ValueError):
                 pass
+        self.privacy_override = self._resolve_privacy_override(merged)
         return merged
 
     def load_checkpoint(self) -> Dict[str, Any]:
@@ -94,6 +251,7 @@ class PluginRuntime:
         t_end: Optional[int] = None,
         actor: str = "owner",
         project: Optional[str] = None,
+        project_hint: Optional[str] = None,
         tags: Optional[List[str]] = None,
         extra_content: Optional[Dict[str, Any]] = None,
         context: Optional[Dict[str, Any]] = None,
@@ -101,17 +259,30 @@ class PluginRuntime:
         locator: Optional[str] = None,
         privacy_tier: Optional[str] = None,
         pii_tags: Optional[List[str]] = None,
+        valid_until: Optional[int] = None,
+        signal_hint: Optional[str] = None,
+        content_hash: Optional[str] = None,
+        content_hash_extra: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Construct a schema-valid RawEventIn v2 payload bound to this plugin's namespace."""
-        tier = privacy_tier or self.default_privacy
-        # Fail-closed guard: local_only plugins never upgrade privacy automatically
-        if self.default_privacy == "local_only" and tier != "local_only":
-            tier = "local_only"
+        user_override = self.privacy_override
+        if user_override in ALLOWED_PRIVACY_TIERS:
+            tier = user_override
+        else:
+            tier = str(privacy_tier or self.default_privacy or "local_only").strip().lower()
+            # Fail-closed guard: local_only plugins never upgrade privacy automatically without explicit user override
+            if self.default_privacy == "local_only" and tier != "local_only":
+                tier = "local_only"
+            if tier not in ALLOWED_PRIVACY_TIERS:
+                tier = "local_only"
 
         clean_title = (title or "").strip()[:240]
         clean_text = (text or "").strip()
         if len(clean_text) > 120_000:
             clean_text = clean_text[:120_000] + "\n...[truncated]"
+
+        t_start_int = int(t_start)
+        t_end_int: Optional[int] = int(t_end) if (t_end is not None and int(t_end) >= t_start_int) else None
 
         content: Dict[str, Any] = {
             "title": clean_title,
@@ -125,22 +296,57 @@ class PluginRuntime:
                     content[k] = v
 
         source_hash = sha256_text(f"{kind}|{clean_title}|{clean_text[:4096]}")
+        computed_content_hash = (
+            str(content_hash).strip().lower()
+            if content_hash and str(content_hash).strip()
+            else compute_content_hash(
+                clean_title,
+                clean_text,
+                t_start_int,
+                t_end_int,
+                extra=content_hash_extra,
+            )
+        )
         provenance: Dict[str, Any] = {
             "connector": self.plugin_id,
             "source_id": str(source_id)[:512],
             "source_hash": source_hash,
+            "content_hash": computed_content_hash,
         }
         if locator:
             provenance["locator"] = str(locator)[:1024]
 
+        ev_context: Dict[str, Any] = dict(context or {})
+
+        norm_signal: Optional[str] = None
+        if signal_hint is not None and str(signal_hint).strip():
+            norm_signal = str(signal_hint).strip().lower()
+            if norm_signal not in VALID_SIGNAL_HINTS:
+                raise ValueError(f"signal_hint must be one of {sorted(VALID_SIGNAL_HINTS)}, got {signal_hint!r}")
+            ev_context["signal_hint"] = norm_signal
+
+        valid_until_int: Optional[int] = None
+        if valid_until is not None:
+            valid_until_int = int(valid_until)
+            if valid_until_int > 0:
+                ev_context["valid_until"] = valid_until_int
+            else:
+                valid_until_int = None
+
+        clean_project_hint = str(project_hint).strip()[:160] if project_hint and str(project_hint).strip() else None
+        if clean_project_hint:
+            ev_context["project_hint"] = clean_project_hint
+
+        resolved_project = str(project).strip()[:160] if project and str(project).strip() else clean_project_hint
+
         ev: Dict[str, Any] = {
             "source": self.source_namespace,
             "kind": kind,
-            "t_start": int(t_start),
+            "t_start": t_start_int,
             "t_observed": now_ms(),
             "actor": actor or "owner",
             "content": content,
-            "context": context or {},
+            "context": ev_context,
             "anchors": sorted({str(a).strip() for a in (anchors or []) if str(a).strip()})[:40],
             "provenance": provenance,
             "privacy": {
@@ -148,17 +354,27 @@ class PluginRuntime:
                 "pii_tags": list(pii_tags or []),
             },
         }
-        if t_end is not None and int(t_end) >= int(t_start):
-            ev["t_end"] = int(t_end)
-        if project:
-            ev["project"] = str(project).strip()[:160]
+        if t_end_int is not None:
+            ev["t_end"] = t_end_int
+        if resolved_project:
+            ev["project"] = resolved_project
+        if valid_until_int is not None:
+            ev["valid_until"] = valid_until_int
+        if norm_signal is not None:
+            ev["signal_hint"] = norm_signal
+        if clean_project_hint is not None:
+            ev["project_hint"] = clean_project_hint
         return ev
+
+    # Alias for v2 connector authoring ergonomic compatibility
+    build_event = make_event
 
     def post_events(self, events: Sequence[Dict[str, Any]], chunk_size: int = 100, timeout_s: float = 20.0) -> Dict[str, Any]:
         """Upload events in chunks to `/api/v2/events/batch` and aggregate totals."""
         totals = {
             "submitted": len(events),
             "created": 0,
+            "updated": 0,
             "existing": 0,
             "deleted_skipped": 0,
             "batches": 0,
@@ -187,6 +403,7 @@ class PluginRuntime:
 
             totals["batches"] += 1
             totals["created"] += int(res.get("created") or 0)
+            totals["updated"] += int(res.get("updated") or 0)
             totals["existing"] += int(res.get("existing") or 0)
             totals["deleted_skipped"] += int(res.get("deleted_skipped") or 0)
         return totals

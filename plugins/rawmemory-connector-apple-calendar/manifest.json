@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "rawmemory-connector-apple-calendar",
   "name": "Apple 日历与提醒事项连接器",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-apple-calendar",
@@ -12,13 +12,17 @@
   "source_namespace": "calendar.local",
   "icon": "calendar",
   "default_privacy": "shareable",
+  "consumption_mode": "live_state",
+  "default_ttl_hours": 336,
   "ui_views": [
     "raw_stream"
   ],
   "capabilities": [
     "rfc5545_ics_parser",
     "macos_calendar_jxa",
-    "macos_reminders_jxa"
+    "macos_reminders_jxa",
+    "content_hash_updates",
+    "ttl_live_state"
   ],
   "platforms": [
     "darwin",

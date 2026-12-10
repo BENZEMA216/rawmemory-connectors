@@ -8,7 +8,7 @@ Works BOTH:
 Usage:
   python3 scripts/verify_and_pack.py sync-sdk
   python3 scripts/verify_and_pack.py verify [--plugin <id>]
-  python3 scripts/verify_and_pack.py pack [--version 0.1.0] [--repo https://github.com/BENZEMA216/rawmemory-connectors]
+  python3 scripts/verify_and_pack.py pack [--version 0.2.0] [--repo https://github.com/BENZEMA216/rawmemory-connectors]
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ import json
 import os
 import py_compile
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +36,9 @@ DIST_DIR = REPO_ROOT / "dist"
 ACTIVE_CORE_NAMESPACES = frozenset({"browser", "clipboard", "window", "ai_chat", "voice", "vault", "notes.manual"})
 ALLOWED_ICONS = frozenset({"chat", "mail", "calendar", "doc", "globe", "tasks", "code", "plug"})
 ALLOWED_PRIVACY = frozenset({"local_only", "redacted", "shareable"})
+ALLOWED_CONSUMPTION_MODES = frozenset({"narrative", "live_state", "hybrid", "archive_only"})
+VALID_SIGNAL_HINTS = frozenset({"high", "normal", "low"})
+CONTENT_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("openai_or_anthropic_key", re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b")),
@@ -49,11 +51,24 @@ TEXT_SUFFIXES = frozenset({".py", ".sh", ".json", ".md", ".txt", ".yml", ".yaml"
 SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", "dist"})
 
 
+def _parse_semver_tuple(version_str: str) -> Tuple[int, int, int]:
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", str(version_str or "").strip())
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
 class _StandaloneSandboxServer:
-    """Pure-stdlib ephemeral sandbox matching Raw Memory Core's `/api/v2/events/batch` contract."""
+    """Pure-stdlib ephemeral sandbox matching Raw Memory Core's `/api/v2/events/batch` v2 contract.
+
+    Supports 3-pass semantics:
+      - Pass 1 (new `source_id`) -> `created += 1`
+      - Pass 2 (same `source_id`, identical `content_hash`) -> `existing += 1`
+      - Pass 3 (same `source_id`, changed `content_hash`) -> `updated += 1`
+    """
 
     def __init__(self) -> None:
-        self.seen_keys: set = set()
+        self.seen_hashes: Dict[Tuple[str, str], str] = {}
         self.events: List[Dict[str, Any]] = []
         self.batch_results: List[Dict[str, int]] = []
         self.validation_errors: List[str] = []
@@ -90,25 +105,36 @@ class _StandaloneSandboxServer:
                     if not isinstance(evs, list):
                         raise ValueError("Payload must include 'events' list")
                     created = 0
+                    updated = 0
                     existing = 0
                     for idx, ev in enumerate(evs):
                         _validate_raw_event_dict(ev, idx)
                         prov = ev["provenance"]
                         key = (str(prov["connector"]), str(prov["source_id"]))
+                        chash = str(prov.get("content_hash") or "").strip().lower()
                         with parent._lock:
                             parent.events.append(ev)
-                            if key in parent.seen_keys:
-                                existing += 1
-                            else:
-                                parent.seen_keys.add(key)
+                            if key not in parent.seen_hashes:
+                                parent.seen_hashes[key] = chash
                                 created += 1
+                            elif chash and parent.seen_hashes[key] != chash:
+                                parent.seen_hashes[key] = chash
+                                updated += 1
+                            else:
+                                existing += 1
                 except Exception as exc:
                     with parent._lock:
                         parent.validation_errors.append(str(exc))
                     self._send(422, {"detail": str(exc)})
                     return
 
-                res = {"created": created, "existing": existing, "deleted_skipped": 0, "links_created": 0}
+                res = {
+                    "created": created,
+                    "updated": updated,
+                    "existing": existing,
+                    "deleted_skipped": 0,
+                    "links_created": 0,
+                }
                 with parent._lock:
                     parent.batch_results.append(res)
                 self._send(201, res)
@@ -139,6 +165,18 @@ def _validate_raw_event_dict(ev: Any, idx: int) -> None:
     prov = ev.get("provenance")
     if not isinstance(prov, dict) or not str(prov.get("connector") or "").strip() or not str(prov.get("source_id") or "").strip():
         raise ValueError(f"event[{idx}].provenance must include connector and source_id")
+    chash = str(prov.get("content_hash") or "").strip()
+    if not CONTENT_HASH_RE.match(chash):
+        raise ValueError(f"event[{idx}].provenance.content_hash must be 16 lowercase hex chars, got '{chash}'")
+    if ev.get("valid_until") is not None:
+        if not isinstance(ev["valid_until"], int) or ev["valid_until"] <= 0:
+            raise ValueError(f"event[{idx}].valid_until must be positive int ms")
+    if ev.get("signal_hint") is not None:
+        if str(ev["signal_hint"]) not in VALID_SIGNAL_HINTS:
+            raise ValueError(f"event[{idx}].signal_hint invalid: {ev['signal_hint']}")
+    if ev.get("project_hint") is not None:
+        if not isinstance(ev["project_hint"], str) or not ev["project_hint"].strip():
+            raise ValueError(f"event[{idx}].project_hint must be non-empty string")
     priv = ev.get("privacy") or {}
     if not isinstance(priv, dict):
         raise ValueError(f"event[{idx}].privacy must be an object")
@@ -183,7 +221,7 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
         if not ok:
             errors.append(f"[{name}] {detail}")
 
-    # 1. Manifest schema & namespace policy
+    # 1. Manifest schema, namespace policy & v2 consumption_mode contract
     try:
         manifest = json.loads((pdir / "manifest.json").read_text(encoding="utf-8"))
     except Exception as exc:
@@ -192,8 +230,13 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
 
     pid = str(manifest.get("id") or "")
     ns = str(manifest.get("source_namespace") or "")
+    version = str(manifest.get("version") or "0.0.0")
+    ver_tuple = _parse_semver_tuple(version)
     default_privacy = str(manifest.get("default_privacy") or "local_only")
     icon = str(manifest.get("icon") or "plug")
+    consumption_mode = manifest.get("consumption_mode")
+    default_ttl_hours = manifest.get("default_ttl_hours")
+
     if pid != pdir.name or not re.match(r"^[a-z0-9][a-z0-9._-]{1,63}$", pid):
         record("manifest_schema", False, f"id '{pid}' must match directory name '{pdir.name}'")
     elif ns in ACTIVE_CORE_NAMESPACES:
@@ -207,7 +250,32 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
     elif not isinstance(manifest.get("actions"), list) or not manifest["actions"]:
         record("manifest_schema", False, "at least one action is required")
     else:
-        record("manifest_schema", True, f"{pid} v{manifest.get('version')} ({ns})")
+        record("manifest_schema", True, f"{pid} v{version} ({ns})")
+
+    if consumption_mode is not None:
+        mode_str = str(consumption_mode).strip()
+        if mode_str not in ALLOWED_CONSUMPTION_MODES:
+            record(
+                "consumption_mode_contract",
+                False,
+                f"invalid consumption_mode '{mode_str}' (allowed: {sorted(ALLOWED_CONSUMPTION_MODES)})",
+            )
+        elif mode_str in {"live_state", "hybrid"} and (
+            not isinstance(default_ttl_hours, (int, float)) or isinstance(default_ttl_hours, bool) or default_ttl_hours <= 0
+        ):
+            record(
+                "consumption_mode_contract",
+                False,
+                f"consumption_mode '{mode_str}' requires positive numeric default_ttl_hours",
+            )
+        else:
+            metrics["consumption_mode"] = mode_str
+            record("consumption_mode_contract", True, f"consumption_mode={mode_str}")
+    elif ver_tuple >= (0, 2, 0):
+        record("consumption_mode_contract", False, "v0.2+ manifests MUST declare consumption_mode")
+    else:
+        metrics["consumption_mode"] = "legacy"
+        record("consumption_mode_contract", True, "legacy v0.1.x (consumption_mode optional)")
 
     # 2. SDK parity check (vendored SDK must match repo sdk/rm_plugin_sdk.py)
     vendored_sdk = pdir / "scripts" / "rm_plugin_sdk.py"
@@ -249,7 +317,7 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
     else:
         record("security_and_syntax", True, f"0 leaks/traversal issues ({py_count} .py checked)")
 
-    # 4. Fixture presence & 2-pass sandboxed ingestion idempotency
+    # 4. Fixture presence & 2-pass sandboxed ingestion idempotency + content_hash validation
     fdir = pdir / "fixtures"
     if not fdir.is_dir() or not any(fdir.iterdir()):
         record("fixtures", False, "fixtures/ directory missing or empty")
@@ -288,6 +356,8 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
                 "RAW_MEMORY_CONFORMANCE_FIXTURE": "1",
                 "RAW_MEMORY_FIXTURE_DIR": str(fdir),
             }
+            # Ensure conformance checks default fail-closed behavior cleanly without ambient privacy overrides
+            env.pop("RAW_MEMORY_PLUGIN_PRIVACY", None)
 
             p1 = subprocess.run(cmd, cwd=str(pdir), env=env, capture_output=True, text=True, timeout=25, check=False)
             if p1.returncode != 0:
@@ -309,6 +379,23 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
                 else:
                     record("namespace_isolation", True, f"all events isolated to '{ns}'")
 
+                missing_hashes = [
+                    (e.get("provenance") or {}).get("source_id")
+                    for e in sandbox.events
+                    if not CONTENT_HASH_RE.match(str((e.get("provenance") or {}).get("content_hash") or ""))
+                ]
+                if missing_hashes:
+                    record("content_hash_contract", False, f"{len(missing_hashes)} events missing valid 16-hex provenance.content_hash")
+                else:
+                    record("content_hash_contract", True, f"all {len(sandbox.events)} events emit deterministic 16-hex content_hash")
+
+                if str(consumption_mode or "").strip() in {"live_state", "hybrid"}:
+                    ttl_events = [e for e in sandbox.events if isinstance(e.get("valid_until"), int) and e["valid_until"] > 0]
+                    if not ttl_events:
+                        record("live_state_ttl", False, f"consumption_mode={consumption_mode} requires events with positive int valid_until")
+                    else:
+                        record("live_state_ttl", True, f"{len(ttl_events)}/{len(sandbox.events)} events emit valid_until")
+
                 if default_privacy == "local_only":
                     leaked = [
                         (e.get("provenance") or {}).get("source_id")
@@ -320,20 +407,26 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
                     else:
                         record("privacy_fail_closed", True, "all events respect local_only fail-closed default")
 
-                # Pass 2: immediate re-sync MUST be 100% idempotent (0 new created)
+                # Pass 2: immediate re-sync MUST be 100% idempotent (0 new created, 0 spurious content_hash updates)
                 before_batches = len(sandbox.batch_results)
                 p2 = subprocess.run(cmd, cwd=str(pdir), env=env, capture_output=True, text=True, timeout=25, check=False)
                 if p2.returncode != 0:
                     record("idempotency_pass2", False, f"rc={p2.returncode} err={(p2.stderr or p2.stdout).strip()[:240]}")
                 else:
                     p2_created = sum(r["created"] for r in sandbox.batch_results[before_batches:])
+                    p2_updated = sum(r["updated"] for r in sandbox.batch_results[before_batches:])
                     p2_existing = sum(r["existing"] for r in sandbox.batch_results[before_batches:])
                     metrics["pass2_created"] = p2_created
+                    metrics["pass2_updated"] = p2_updated
                     metrics["pass2_existing"] = p2_existing
-                    if p2_created != 0:
-                        record("idempotency_pass2", False, f"pass2 created {p2_created} duplicate events (expected 0)")
+                    if p2_created != 0 or p2_updated != 0:
+                        record(
+                            "idempotency_pass2",
+                            False,
+                            f"pass2 expected 0 created & 0 updated, got created={p2_created}, updated={p2_updated}",
+                        )
                     else:
-                        record("idempotency_pass2", True, f"0 duplicates on re-sync ({p2_existing} deduplicated)")
+                        record("idempotency_pass2", True, f"0 duplicates / 0 spurious updates ({p2_existing} deduplicated)")
     finally:
         sandbox.stop()
 
@@ -360,9 +453,10 @@ def cmd_verify(single_id: Optional[str]) -> int:
         status = "PASS" if res["ok"] else "FAIL"
         m = res["metrics"]
         print(
-            f"[{status}] {pdir.name}: "
+            f"[{status}] {pdir.name} ({m.get('consumption_mode', '-')}): "
             f"pass1_created={m.get('pass1_created', 0)}, "
             f"pass2_created={m.get('pass2_created', '-')}, "
+            f"pass2_updated={m.get('pass2_updated', '-')}, "
             f"py={m.get('py_files_checked', 0)}"
         )
         if not res["ok"]:
@@ -405,24 +499,27 @@ def cmd_pack(version_override: Optional[str], repo_url: str) -> int:
         digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
         sha_lines.append(f"{digest}  {archive_name}")
         tag = f"v{ver}"
-        registry_entries.append(
-            {
-                "id": pid,
-                "name": manifest["name"],
-                "version": ver,
-                "author": manifest.get("author") or "BENZEMA216 (Community)",
-                "description": manifest["description"],
-                "disclaimer": manifest["disclaimer"],
-                "source_namespace": manifest["source_namespace"],
-                "icon": manifest.get("icon") or "plug",
-                "default_privacy": manifest.get("default_privacy") or "local_only",
-                "ui_views": manifest.get("ui_views") or ["raw_stream"],
-                "platforms": manifest.get("platforms") or ["darwin", "linux", "win32"],
-                "repository": f"{repo_url.rstrip('/')}/tree/main/plugins/{pid}",
-                "download_url": f"{repo_url.rstrip('/')}/releases/download/{tag}/{archive_name}",
-                "sha256": digest,
-            }
-        )
+        entry: Dict[str, Any] = {
+            "id": pid,
+            "name": manifest["name"],
+            "version": ver,
+            "author": manifest.get("author") or "BENZEMA216 (Community)",
+            "description": manifest["description"],
+            "disclaimer": manifest["disclaimer"],
+            "source_namespace": manifest["source_namespace"],
+            "icon": manifest.get("icon") or "plug",
+            "default_privacy": manifest.get("default_privacy") or "local_only",
+            "ui_views": manifest.get("ui_views") or ["raw_stream"],
+            "platforms": manifest.get("platforms") or ["darwin", "linux", "win32"],
+            "repository": f"{repo_url.rstrip('/')}/tree/main/plugins/{pid}",
+            "download_url": f"{repo_url.rstrip('/')}/releases/download/{tag}/{archive_name}",
+            "sha256": digest,
+        }
+        if manifest.get("consumption_mode"):
+            entry["consumption_mode"] = manifest["consumption_mode"]
+        if manifest.get("default_ttl_hours") is not None:
+            entry["default_ttl_hours"] = manifest["default_ttl_hours"]
+        registry_entries.append(entry)
         print(f"Packed {archive_name} ({out_path.stat().st_size} bytes) sha256={digest[:16]}...")
 
     (DIST_DIR / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
@@ -438,7 +535,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Raw Memory community connectors conformance & packaging tool")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("sync-sdk", help="Vendor sdk/rm_plugin_sdk.py into every plugin's scripts/")
-    p_ver = sub.add_parser("verify", help="Run 5-gate conformance verification on plugins")
+    p_ver = sub.add_parser("verify", help="Run conformance verification on plugins")
     p_ver.add_argument("--plugin", default=None, help="Verify only one plugin id")
     p_pack = sub.add_parser("pack", help="Verify and pack all plugins into dist/*.rmplugin + SHA256SUMS")
     p_pack.add_argument("--version", default=None, help="Release version override")

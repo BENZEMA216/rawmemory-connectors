@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Obsidian Vault read-only connector for Raw Memory (`notes.obsidian`).
 
-Hardened for macOS iCloud Drive / TCC-protected vaults:
+Hardened for macOS iCloud Drive / TCC-protected vaults & v2 Context Contract:
   - Scans each discovered vault in an isolated short-timeout subprocess so a single
     cloud-evicted or TCC-blocked folder never stalls other healthy local vaults.
-  - Uses an incremental mtime checkpoint to skip unchanged notes on subsequent runs.
+  - Uses incremental mtime + content_hash checkpoint so edited notes re-sync with
+    an updated `provenance.content_hash` while untouched notes are skipped.
+  - Filters empty and template-only notes via `is_low_signal_empty` before ingest.
+  - Emits `signal_hint` and `project_hint` under `consumption_mode: narrative`.
 """
 
 from __future__ import annotations
@@ -19,7 +22,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rm_plugin_sdk import PluginRuntime, now_ms, parse_csv_list, run_cmd_safe, sha256_text  # noqa: E402
+from rm_plugin_sdk import (  # noqa: E402
+    PluginRuntime,
+    is_low_signal_empty,
+    now_ms,
+    parse_csv_list,
+    run_cmd_safe,
+    sha256_text,
+)
 
 PLUGIN_ID = "rawmemory-connector-obsidian"
 SOURCE_NS = "notes.obsidian"
@@ -41,6 +51,42 @@ DEFAULT_EXCLUDES = {
     "build",
     "__pycache__",
 }
+HIGH_SIGNAL_KEYWORDS = frozenset(
+    {
+        "decision",
+        "decisions",
+        "rfc",
+        "adr",
+        "architecture",
+        "spec",
+        "roadmap",
+        "milestone",
+        "design",
+        "review",
+        "postmortem",
+        "summary",
+        "playbook",
+        "project",
+        "决策",
+        "架构",
+        "方案",
+        "复盘",
+        "总结",
+    }
+)
+LOW_SIGNAL_KEYWORDS = frozenset(
+    {
+        "scratch",
+        "scratchpad",
+        "inbox",
+        "clippings",
+        "archive",
+        "tmp",
+        "temp",
+        "草稿",
+        "暂存",
+    }
+)
 
 
 def discover_vaults(configured_paths: List[str]) -> List[Tuple[str, Path]]:
@@ -199,6 +245,60 @@ def scan_vault_isolated(
         return [], "vault_scan_parse_error"
 
 
+def _is_template_frontmatter(meta: Dict[str, Any]) -> bool:
+    if str(meta.get("template") or "").strip().lower() in {"true", "yes", "1"}:
+        return True
+    if str(meta.get("type") or "").strip().lower() in {"template", "templater"}:
+        return True
+    return False
+
+
+def classify_note_signal(
+    meta: Dict[str, Any],
+    rel: str,
+    body: str,
+    tags: List[str],
+    wikilinks: List[str],
+) -> str:
+    """Classify Obsidian note importance into v2 signal_hint ('high' | 'normal' | 'low')."""
+    explicit = str(meta.get("signal") or meta.get("signal_hint") or "").strip().lower()
+    if explicit in {"high", "normal", "low"}:
+        return explicit
+
+    if str(meta.get("pinned") or "").strip().lower() in {"true", "yes", "1"}:
+        return "high"
+
+    status = str(meta.get("status") or "").strip().lower()
+    if status in {"decision", "rfc", "spec", "active", "accepted"}:
+        return "high"
+
+    tokens = {t.lower().split("/")[0] for t in tags if t}
+    for part in Path(rel).parts:
+        for tok in re.split(r"[^a-zA-Z0-9\u4e00-\u9fff]+", part.lower()):
+            if tok:
+                tokens.add(tok)
+
+    if tokens & HIGH_SIGNAL_KEYWORDS:
+        return "high"
+    if tokens & LOW_SIGNAL_KEYWORDS:
+        return "low"
+    if len(body) >= 400 and (len(wikilinks) >= 2 or len(tags) >= 2):
+        return "high"
+    if len(body) < 80 and not wikilinks and not tags:
+        return "low"
+    return "normal"
+
+
+def resolve_project_hint(meta: Dict[str, Any], vault_name: str, rel: str) -> str:
+    fm_proj = str(meta.get("project") or "").strip()
+    if fm_proj:
+        return fm_proj
+    parts = Path(rel).parts
+    if len(parts) >= 3 and parts[0].lower() in {"projects", "project", "work", "项目"}:
+        return parts[1]
+    return vault_name
+
+
 def build_note_event(rt: PluginRuntime, mtime: float, vault_name: str, vault_dir: Path, rel: str) -> Optional[Dict[str, Any]]:
     md_path = vault_dir / rel
     try:
@@ -211,8 +311,13 @@ def build_note_event(rt: PluginRuntime, mtime: float, vault_name: str, vault_dir
         return None
 
     meta, body = parse_frontmatter(raw_text)
+    if _is_template_frontmatter(meta):
+        return None
+
     h1_match = H1_RE.search(body)
     title = str(meta.get("title") or (h1_match.group(1) if h1_match else md_path.stem)).strip()
+    if is_low_signal_empty(title, body):
+        return None
 
     tags: List[str] = []
     fm_tags = meta.get("tags")
@@ -221,14 +326,17 @@ def build_note_event(rt: PluginRuntime, mtime: float, vault_name: str, vault_dir
     elif isinstance(fm_tags, str):
         tags.extend(t.lstrip("#") for t in parse_csv_list(fm_tags))
     tags.extend(m.group(1) for m in INLINE_TAG_RE.finditer(body))
+    sorted_tags = sorted({t.strip() for t in tags if t.strip()})
 
     wikilinks = sorted({m.group(1).strip() for m in WIKILINK_RE.finditer(body) if m.group(1).strip()})[:40]
-    anchors = [f"vault:{vault_name}", *[f"tag:{t}" for t in sorted(set(tags))[:20]], *[f"link:{w}" for w in wikilinks[:20]]]
+    anchors = [f"vault:{vault_name}", *[f"tag:{t}" for t in sorted_tags[:20]], *[f"link:{w}" for w in wikilinks[:20]]]
 
     folder = Path(rel).parent.as_posix()
     if folder == ".":
         folder = ""
 
+    signal_hint = classify_note_signal(meta, rel, body, sorted_tags, wikilinks)
+    project_hint = resolve_project_hint(meta, vault_name, rel)
     source_id = f"obsidian:{sha256_text(f'{vault_name}:{rel}')[:32]}"
     t_start = int(mtime * 1000) if mtime > 0 else now_ms()
     return rt.make_event(
@@ -239,11 +347,14 @@ def build_note_event(rt: PluginRuntime, mtime: float, vault_name: str, vault_dir
         text=body,
         actor="owner",
         project=vault_name,
-        tags=tags,
+        project_hint=project_hint,
+        signal_hint=signal_hint,
+        tags=sorted_tags,
         extra_content={"wikilinks": wikilinks, "path": rel},
         context={"vault": vault_name, "folder": folder, "path": rel, "char_len": len(body)},
         anchors=anchors,
         locator=f"obsidian://open?vault={vault_name}&file={rel}",
+        content_hash_extra={"tags": sorted_tags, "wikilinks": wikilinks},
     )
 
 
@@ -286,7 +397,7 @@ def main() -> int:
         if not vaults:
             rt.emit_summary(
                 status="no_vaults_found",
-                ingest={"submitted": 0, "created": 0, "existing": 0},
+                ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
                 notes=["未检测到 Obsidian Vault；请在插件设置中填写 vault_paths。"],
             )
             return 0
@@ -310,9 +421,11 @@ def main() -> int:
     # Incremental checkpoint filter (live mode only; fixture mode always submits to prove HubStore idempotency)
     ckpt = {} if rt.is_fixture_mode else rt.load_checkpoint()
     seen_mtimes: Dict[str, int] = dict(ckpt.get("seen_mtimes") or {}) if isinstance(ckpt.get("seen_mtimes"), dict) else {}
+    seen_hashes: Dict[str, str] = dict(ckpt.get("seen_hashes") or {}) if isinstance(ckpt.get("seen_hashes"), dict) else {}
 
     events: List[Dict[str, Any]] = []
     skipped_unchanged = 0
+    skipped_empty = 0
     for mtime, vname, vdir, rel in candidates:
         if len(events) >= max_files:
             break
@@ -321,13 +434,22 @@ def main() -> int:
             break
         sid = f"obsidian:{sha256_text(f'{vname}:{rel}')[:32]}"
         mtime_ms = int(mtime * 1000)
-        if not rt.is_fixture_mode and seen_mtimes.get(sid) == mtime_ms:
+        if not rt.is_fixture_mode and seen_mtimes.get(sid) == mtime_ms and sid in seen_hashes:
             skipped_unchanged += 1
             continue
         ev = build_note_event(rt, mtime, vname, vdir, rel)
-        if ev is not None:
-            events.append(ev)
+        if ev is None:
+            skipped_empty += 1
+            continue
+        ev_hash = str((ev.get("provenance") or {}).get("content_hash") or "")
+        if not rt.is_fixture_mode and ev_hash and seen_hashes.get(sid) == ev_hash:
             seen_mtimes[sid] = mtime_ms
+            skipped_unchanged += 1
+            continue
+        events.append(ev)
+        seen_mtimes[sid] = mtime_ms
+        if ev_hash:
+            seen_hashes[sid] = ev_hash
 
     ingest = rt.post_events(events, chunk_size=40, timeout_s=15.0)
     if not rt.is_fixture_mode:
@@ -335,13 +457,19 @@ def main() -> int:
         if len(seen_mtimes) > 10000:
             newest_keys = sorted(seen_mtimes.items(), key=lambda kv: kv[1], reverse=True)[:10000]
             seen_mtimes = dict(newest_keys)
-        rt.save_checkpoint({"last_sync_ms": now_ms(), "seen_mtimes": seen_mtimes})
+            keep_set = set(seen_mtimes.keys())
+            seen_hashes = {k: v for k, v in seen_hashes.items() if k in keep_set}
+        rt.save_checkpoint({"last_sync_ms": now_ms(), "seen_mtimes": seen_mtimes, "seen_hashes": seen_hashes})
 
     rt.emit_summary(
         status="ok",
         ingest=ingest,
         notes=notes_msg,
-        extra={"skipped_unchanged": skipped_unchanged, "elapsed_s": round(time.monotonic() - t0, 2)},
+        extra={
+            "skipped_unchanged": skipped_unchanged,
+            "skipped_empty": skipped_empty,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        },
     )
     return 0
 

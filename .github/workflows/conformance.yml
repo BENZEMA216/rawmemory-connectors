@@ -23,11 +23,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run 5-gate Conformance Harness on all plugins
+      - name: Run Conformance Harness on all plugins
         run: python3 scripts/verify_and_pack.py verify
+      - name: Run SDK & connector unit tests
+        run: python3 -m unittest discover -s tests -v
       - name: Verify macOS system /usr/bin/python3 compatibility
         if: runner.os == 'macOS' && hashFiles('/usr/bin/python3') != ''
-        run: /usr/bin/python3 scripts/verify_and_pack.py verify
+        run: |
+          /usr/bin/python3 scripts/verify_and_pack.py verify
+          /usr/bin/python3 -m unittest discover -s tests -v
       - name: Verify deterministic .rmplugin packaging & SHA256SUMS
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |

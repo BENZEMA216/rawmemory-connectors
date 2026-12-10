@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Apple Calendar / Reminders & RFC 5545 .ics connector for Raw Memory (`calendar.local`)."""
+"""Apple Calendar / Reminders & RFC 5545 .ics connector for Raw Memory (`calendar.local`).
+
+Upgraded for v2 Context Contract (`consumption_mode: live_state`, `default_ttl_hours: 336`):
+  - Emits deterministic `provenance.content_hash` so edited summaries, locations,
+    schedules, or status updates refresh cleanly on re-sync.
+  - Sets `valid_until = t_end + 2h` for calendar events so past meetings automatically
+    exit live working context while upcoming 14-day meetings remain live.
+  - Emits `signal_hint` and `project_hint` (calendar / reminder list name).
+"""
 
 from __future__ import annotations
 
@@ -14,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
+    is_low_signal_empty,
     iter_files_limited,
     now_ms,
     parse_csv_list,
@@ -25,6 +34,11 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-apple-calendar"
 SOURCE_NS = "calendar.local"
 DEFAULT_PRIVACY = "shareable"
+ONE_HOUR_MS = 3600 * 1000
+TWO_HOURS_MS = 2 * 3600 * 1000
+TTL_14D_MS = 336 * 3600 * 1000
+_CAL_PLACEHOLDER_SUMMARIES = frozenset({"untitled", "new event", "untitled event", "未命名", "新建日程"})
+_REM_PLACEHOLDER_NAMES = frozenset({"untitled", "new reminder", "todo", "tbd", "未命名", "新建提醒"})
 
 
 def _unfold_ics_lines(raw_text: str) -> List[str]:
@@ -129,7 +143,7 @@ def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict
     }}
     JSON.stringify(out);
     """
-    rc, stdout, stderr = run_cmd_safe(["osascript", "-l", "JavaScript", "-e", jxa], timeout_s=12.0)
+    rc, stdout, _ = run_cmd_safe(["osascript", "-l", "JavaScript", "-e", jxa], timeout_s=12.0)
     if rc == 124:
         return [], "apple_calendar_jxa_timeout (请在 系统设置 -> 隐私与安全性 -> 自动化 中授权访问日历，或使用 .ics 导入目录)"
     if rc != 0:
@@ -180,20 +194,38 @@ def query_macos_reminders_jxa() -> Tuple[List[Dict[str, Any]], Optional[str]]:
         return [], "apple_reminders_jxa_parse_error"
 
 
-def build_cal_event(rt: PluginRuntime, raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def build_cal_event(
+    rt: PluginRuntime,
+    raw: Dict[str, Any],
+    *,
+    now_override: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
     summary = str(raw.get("SUMMARY") or "").strip()
     desc = str(raw.get("DESCRIPTION") or "").strip()
     loc = str(raw.get("LOCATION") or "").strip()
     if not summary and not desc:
         return None
-    now = now_ms()
+    if summary.lower() in _CAL_PLACEHOLDER_SUMMARIES and not desc and not loc:
+        return None
+    now = now_override if now_override is not None else now_ms()
     t_start = parse_ics_timestamp(str(raw.get("DTSTART") or ""), now)
     t_end_raw = str(raw.get("DTEND") or "")
     t_end = parse_ics_timestamp(t_end_raw, t_start) if t_end_raw else None
+    if t_end is not None and t_end < t_start:
+        t_end = t_start
     cal_name = str(raw.get("_calendar") or "Calendar").strip()
+    status = str(raw.get("STATUS") or "confirmed").strip().lower()
     uid = str(raw.get("UID") or "").strip() or sha256_text(f"{cal_name}|{summary}|{t_start}")[:24]
 
-    lines = [summary]
+    effective_end = t_end if t_end is not None else (t_start + ONE_HOUR_MS)
+    if status == "cancelled":
+        valid_until = min(t_start, now - 1000)
+        signal_hint = "low"
+    else:
+        valid_until = effective_end + TWO_HOURS_MS
+        signal_hint = "high" if (desc or loc) else "normal"
+
+    lines = [summary] if summary else []
     if loc:
         lines.append(f"Location: {loc}")
     if desc:
@@ -203,37 +235,55 @@ def build_cal_event(rt: PluginRuntime, raw: Dict[str, Any]) -> Optional[Dict[str
         kind="calendar_event",
         t_start=t_start,
         t_end=t_end,
+        valid_until=valid_until,
         source_id=f"cal:{uid}:{t_start}",
         title=summary or "Calendar Event",
         text="\n\n".join(lines),
         project=cal_name,
-        tags=["calendar", cal_name],
-        context={"calendar": cal_name, "location": loc, "status": str(raw.get("STATUS") or "confirmed")},
+        project_hint=cal_name,
+        signal_hint=signal_hint,
+        tags=["calendar", cal_name, *([status] if status != "confirmed" else [])],
+        context={"calendar": cal_name, "location": loc, "status": status},
         anchors=[f"calendar:{cal_name}"],
         locator=str(raw.get("URL") or "") or None,
+        content_hash_extra={"calendar": cal_name, "location": loc, "status": status},
     )
 
 
-def build_reminder_event(rt: PluginRuntime, raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def build_reminder_event(
+    rt: PluginRuntime,
+    raw: Dict[str, Any],
+    *,
+    now_override: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
     name = str(raw.get("name") or "").strip()
     body = str(raw.get("body") or "").strip()
     if not name and not body:
         return None
-    now = now_ms()
-    t_start = parse_iso_to_ms(raw.get("due") or raw.get("created"), now)
+    if not body and name.lower() in _REM_PLACEHOLDER_NAMES:
+        return None
+    now = now_override if now_override is not None else now_ms()
+    due_raw = str(raw.get("due") or "").strip()
+    t_start = parse_iso_to_ms(due_raw or raw.get("created"), now)
     lst = str(raw.get("list") or "Reminders").strip()
     rid = str(raw.get("id") or "").strip() or sha256_text(f"{lst}|{name}")[:24]
     text = name + (f"\n\n{body}" if body else "")
+    valid_until = max(t_start, now) + TTL_14D_MS
+    signal_hint = "high" if due_raw else "normal"
     return rt.make_event(
         kind="reminder",
         t_start=t_start,
+        valid_until=valid_until,
         source_id=f"rem:{rid}",
         title=name or "Reminder",
         text=text,
         project=lst,
+        project_hint=lst,
+        signal_hint=signal_hint,
         tags=["reminder", lst],
-        context={"list": lst, "due": raw.get("due") or ""},
+        context={"list": lst, "due": due_raw},
         anchors=[f"reminder:{lst}"],
+        content_hash_extra={"list": lst, "due": due_raw},
     )
 
 

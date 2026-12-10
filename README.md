@@ -2,16 +2,15 @@
 
 Independent community-maintained data source connector plugins (`.rmplugin`) for [Raw Memory](https://github.com/rawmemory/context-instrumentality-project), keeping the core workbench 100% neutral and lightweight.
 
-## Included Connectors (`v0.1.0`)
+## Flagship v2 Connectors (`v0.2.0` · Context Contract)
 
-| Plugin ID | Source Namespace | Icon | Default Privacy | Upstream Mechanism |
-| --- | --- | --- | --- | --- |
-| `rawmemory-connector-obsidian` | `notes.obsidian` | `doc` | `shareable` | Auto-discovers local Obsidian vaults (`obsidian.json`) + YAML frontmatter, `#tags`, `[[wiki-links]]` |
-| `rawmemory-connector-lark` | `im.lark` | `chat` | `local_only` | Official local `lark-cli` (Calendar agenda, Tasks assigned to me, recent Docs/Wiki metadata) |
-| `rawmemory-connector-apple-calendar` | `calendar.local` | `calendar` | `shareable` | Local `.ics` folders + macOS Calendar/Reminders JXA (`osascript`) with safe timeout |
-| `rawmemory-connector-github` | `dev.github` | `code` | `shareable` | Official local `gh` CLI (authored/review PRs, issues, starred repos) |
-| `rawmemory-connector-things` | `tasks.things` | `tasks` | `shareable` | macOS Things 3 AppleScript/JXA + local JSON drop folder + optional read-only SQLite copy |
-| `rawmemory-connector-mail` | `email.local` | `mail` | `local_only` | Local `.eml`/`.mbox` drop folders + optional opt-in Apple Mail `.emlx` (strips auth headers) |
+| Plugin ID | Source Namespace | Mode | TTL | Default Privacy | Upstream Mechanism |
+| --- | --- | --- | --- | --- | --- |
+| `rawmemory-connector-obsidian` | `notes.obsidian` | `narrative` | — | `shareable` | Local Obsidian vaults (`obsidian.json`) + YAML frontmatter, `#tags`, `[[wiki-links]]`, noise filter & `content_hash` updates |
+| `rawmemory-connector-github` | `dev.github` | `hybrid` | `336h` | `shareable` | Official local `gh` CLI (authored/reviewed PRs, issues, discussions, starred repos) with open/closed `valid_until` TTL |
+| `rawmemory-connector-apple-calendar` | `calendar.local` | `live_state` | `336h` | `shareable` | Local `.ics` folders + macOS Calendar/Reminders JXA (`osascript`) with `valid_until = t_end + 2h` live context expiration |
+
+Additional legacy v0.1.x connectors (`rawmemory-connector-lark`, `rawmemory-connector-things`, `rawmemory-connector-mail`) remain in `plugins/` for conformance compatibility.
 
 ## Installation
 
@@ -24,12 +23,13 @@ Or download any `.rmplugin` asset from [GitHub Releases](https://github.com/BENZ
 
 ## Conformance & Quality Gates
 
-Every pull request runs `.github/workflows/conformance.yml` across **Python 3.9 & 3.12**, verifying:
-- Manifest schema & active-core namespace safety
-- SDK parity & zero third-party dependencies
+Every pull request runs `.github/workflows/conformance.yml` across **Python 3.9+ / 3.10 / 3.12**, verifying:
+- Manifest schema, `consumption_mode` / `default_ttl_hours` v2 contract & active-core namespace safety
+- SDK parity & zero third-party dependencies (pure Python 3.9+ stdlib)
 - Secret, personal-path & path-traversal static scanning
 - Live ephemeral localhost `/api/v2/events/batch` ingestion using synthetic `fixtures/`
-- Fail-closed `local_only` privacy enforcement
-- **2-pass idempotency proof** (`pass2_created == 0` on immediate re-sync)
+- Deterministic 16-hex `provenance.content_hash` on every event
+- Fail-closed `local_only` privacy enforcement (with Workbench user override support via `RAW_MEMORY_PLUGIN_PRIVACY` / `default_privacy_override`)
+- **3-pass update & 2-pass idempotency proof** (`pass2_created == 0`, `pass2_updated == 0` on unchanged re-sync; `updated += 1` when `content_hash` changes)
 
 See [PLUGIN_RULES.md](PLUGIN_RULES.md) for the complete contributor guide.
