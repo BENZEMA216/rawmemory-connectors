@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -153,6 +154,44 @@ def is_low_signal_empty(title: str, body_text: str) -> bool:
     return False
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _loopback_endpoint(base: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(base)
+        if (parts.scheme in ("http", "https") and parts.hostname in ("127.0.0.1", "::1", "localhost")
+                and parts.path in ("", "/") and parts.port != 0 and not parts.query and not parts.fragment
+                and parts.username is None and parts.password is None):
+            return base.rstrip("/") + "/api/v2/events/batch"
+    except ValueError:
+        pass
+    raise RuntimeError("Connector output requires a loopback Workbench URL")
+
+
+def _paused(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        if path.stat().st_size > 16384:
+            return True
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (ValueError, OSError):
+        return True
+    if not isinstance(state, dict) or type(state.get("paused", False)) is not bool:
+        return True
+    for key in ("paused_until_ms", "until_ms"):
+        if state.get(key) is not None and type(state[key]) is not int:
+            return True
+    if (state.get("paused_until_ms") or 0) > now_ms():
+        return True
+    return bool(state.get("paused") and (state.get("until_ms") is None or state["until_ms"] > now_ms()))
+
+
 class PluginRuntime:
     """Execution context resolved from Raw Memory plugin environment variables."""
 
@@ -171,7 +210,8 @@ class PluginRuntime:
             os.environ.get("RAW_MEMORY_PLUGIN_CONFIG")
             or (self.data_dir / "plugins" / plugin_id / "config.json")
         ).expanduser()
-        self.state_dir = self.data_dir / "plugins" / plugin_id
+        configured_state = os.environ.get("RAW_MEMORY_PLUGIN_STATE_DIR")
+        self.state_dir = Path(configured_state).expanduser() if configured_state else self.data_dir / "plugins" / plugin_id
         self.checkpoint_path = self.state_dir / "checkpoint.json"
         self.is_fixture_mode = os.environ.get("RAW_MEMORY_CONFORMANCE_FIXTURE", "").strip().lower() in {
             "1",
@@ -181,12 +221,27 @@ class PluginRuntime:
         raw_fixture = os.environ.get("RAW_MEMORY_FIXTURE_DIR", "").strip()
         self.fixture_dir = Path(raw_fixture).expanduser() if raw_fixture else (self.plugin_dir / "fixtures")
         self.privacy_override: Optional[str] = self._resolve_privacy_override()
+        self.max_body_chars = 120000
+        self.rate_cap = 10000
+        manifest_path = self.plugin_dir / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("id") == plugin_id and manifest.get("schema_version") == 2:
+                self.max_body_chars = int(manifest.get("max_body_chars", 32768))
+                self.rate_cap = int(manifest.get("rate_cap_per_sync", 500))
+                if not (512 <= self.max_body_chars <= 262144 and 10 <= self.rate_cap <= 10000):
+                    raise RuntimeError("Invalid context contract limits")
+        self.ensure_active()
+
+    def ensure_active(self) -> None:
+        if _paused(self.data_dir / "privacy_pause.json"):
+            raise RuntimeError("Capture paused")
 
     def _resolve_privacy_override(self, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
         """Resolve explicit user privacy override from Workbench env or plugin config."""
         env_val = os.environ.get("RAW_MEMORY_PLUGIN_PRIVACY", "").strip().lower()
-        if env_val in ALLOWED_PRIVACY_TIERS:
-            return env_val
+        if env_val:
+            return env_val if env_val in ALLOWED_PRIVACY_TIERS else "local_only"
         if isinstance(cfg, dict):
             cfg_val = str(cfg.get("default_privacy_override") or "").strip().lower()
             if cfg_val in ALLOWED_PRIVACY_TIERS:
@@ -214,15 +269,18 @@ class PluginRuntime:
     def load_config(self, defaults: Dict[str, Any]) -> Dict[str, Any]:
         """Load user plugin config merged on top of safe defaults."""
         merged = dict(defaults)
+        if self.config_path.is_symlink():
+            raise RuntimeError("Refusing a linked connector configuration")
         if self.config_path.is_file():
             try:
                 raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        if v is not None:
-                            merged[k] = v
             except (OSError, ValueError):
-                pass
+                raise RuntimeError("Cannot read connector configuration") from None
+            if not isinstance(raw, dict):
+                raise RuntimeError("Invalid connector configuration")
+            for k, v in raw.items():
+                if v is not None:
+                    merged[k] = v
         self.privacy_override = self._resolve_privacy_override(merged)
         return merged
 
@@ -278,8 +336,9 @@ class PluginRuntime:
 
         clean_title = (title or "").strip()[:240]
         clean_text = (text or "").strip()
-        if len(clean_text) > 120_000:
-            clean_text = clean_text[:120_000] + "\n...[truncated]"
+        if len(clean_text) > self.max_body_chars:
+            suffix = "\n...[truncated]"
+            clean_text = clean_text[:self.max_body_chars - len(suffix)] + suffix
 
         t_start_int = int(t_start)
         t_end_int: Optional[int] = int(t_end) if (t_end is not None and int(t_end) >= t_start_int) else None
@@ -382,8 +441,12 @@ class PluginRuntime:
         if not events:
             return totals
 
-        url = f"{self.workbench_url}/api/v2/events/batch"
+        if chunk_size <= 0 or len(events) > self.rate_cap:
+            raise RuntimeError("Invalid chunk size or per-sync event budget exceeded")
+        url = _loopback_endpoint(self.workbench_url)
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
         for i in range(0, len(events), chunk_size):
+            self.ensure_active()
             batch = list(events[i : i + chunk_size])
             body = json.dumps({"events": batch}, ensure_ascii=False).encode("utf-8")
             req = urllib.request.Request(
@@ -393,19 +456,24 @@ class PluginRuntime:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                    res = json.loads(resp.read().decode("utf-8"))
+                with client.open(req, timeout=timeout_s) as resp:
+                    if not 200 <= resp.status < 300:
+                        raise RuntimeError("Unexpected Workbench status")
+                    res = json.loads(resp.read(1024 * 1024).decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="ignore")[:300]
-                raise RuntimeError(f"Ingest HTTP {exc.code}: {detail}") from exc
-            except urllib.error.URLError as exc:
-                raise RuntimeError(f"Workbench unreachable at {url}: {exc.reason}") from exc
+                exc.close()
+                raise RuntimeError(f"Ingest HTTP {exc.code}") from None
+            except (OSError, ValueError):
+                raise RuntimeError("Workbench unreachable or invalid response") from None
 
+            fields = ("created", "updated", "existing", "deleted_skipped")
+            if not isinstance(res, dict) or any(
+                type(res.get(key, 0)) is not int or res.get(key, 0) < 0 for key in fields
+            ) or sum(res.get(key, 0) for key in fields) != len(batch):
+                raise RuntimeError("Incomplete Workbench acknowledgement; checkpoint not advanced")
             totals["batches"] += 1
-            totals["created"] += int(res.get("created") or 0)
-            totals["updated"] += int(res.get("updated") or 0)
-            totals["existing"] += int(res.get("existing") or 0)
-            totals["deleted_skipped"] += int(res.get("deleted_skipped") or 0)
+            for key in fields:
+                totals[key] += res.get(key, 0)
         return totals
 
     def emit_summary(
@@ -524,7 +592,7 @@ def iter_files_limited(root: Path, suffixes: Sequence[str], max_files: int = 500
     """Walk directory safely with suffix filtering and hard cap."""
     suffix_set = {s.lower() for s in suffixes}
     count = 0
-    if not root.exists():
+    if root.is_symlink() or not root.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(str(root)):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
@@ -532,7 +600,7 @@ def iter_files_limited(root: Path, suffixes: Sequence[str], max_files: int = 500
             if fname.startswith("."):
                 continue
             p = Path(dirpath) / fname
-            if p.suffix.lower() in suffix_set:
+            if p.suffix.lower() in suffix_set and not p.is_symlink() and p.is_file():
                 yield p
                 count += 1
                 if count >= max_files:

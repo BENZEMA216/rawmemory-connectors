@@ -37,3 +37,8 @@ jobs:
         run: |
           python3 scripts/verify_and_pack.py pack
           (cd dist && sha256sum -c SHA256SUMS)
+          cp dist/SHA256SUMS "$RUNNER_TEMP/first-build.sha256"
+          python3 scripts/verify_and_pack.py pack
+          (cd dist && sha256sum -c "$RUNNER_TEMP/first-build.sha256")
+          cmp "$RUNNER_TEMP/first-build.sha256" dist/SHA256SUMS
+          test "$(find dist -name '*.rmplugin' | wc -l)" -eq 3

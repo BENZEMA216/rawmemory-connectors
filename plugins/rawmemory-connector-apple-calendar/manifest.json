@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "rawmemory-connector-apple-calendar",
   "name": "Apple 日历与提醒事项连接器",
   "version": "0.2.0",
@@ -12,6 +12,8 @@
   "source_namespace": "calendar.local",
   "icon": "calendar",
   "default_privacy": "shareable",
+  "max_body_chars": 120000,
+  "rate_cap_per_sync": 10000,
   "consumption_mode": "live_state",
   "default_ttl_hours": 336,
   "ui_views": [

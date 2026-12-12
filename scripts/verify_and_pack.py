@@ -36,7 +36,7 @@ DIST_DIR = REPO_ROOT / "dist"
 ACTIVE_CORE_NAMESPACES = frozenset({"browser", "clipboard", "window", "ai_chat", "voice", "vault", "notes.manual"})
 ALLOWED_ICONS = frozenset({"chat", "mail", "calendar", "doc", "globe", "tasks", "code", "plug"})
 ALLOWED_PRIVACY = frozenset({"local_only", "redacted", "shareable"})
-ALLOWED_CONSUMPTION_MODES = frozenset({"narrative", "live_state", "hybrid", "archive_only"})
+ALLOWED_CONSUMPTION_MODES = frozenset({"narrative", "live_state", "hybrid"})
 VALID_SIGNAL_HINTS = frozenset({"high", "normal", "low"})
 CONTENT_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
@@ -252,6 +252,14 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
     else:
         record("manifest_schema", True, f"{pid} v{version} ({ns})")
 
+    if ver_tuple >= (0, 2, 0):
+        limits = {"max_body_chars": (512, 262144), "rate_cap_per_sync": (10, 10000)}
+        if manifest.get("schema_version") != 2:
+            record("schema_version", False, "v0.2+ requires schema_version 2")
+        for key, (lo, hi) in limits.items():
+            value = manifest.get(key)
+            if type(value) is not int or not lo <= value <= hi:
+                record("contract_limits", False, f"{key} must be an integer from {lo} through {hi}")
     if consumption_mode is not None:
         mode_str = str(consumption_mode).strip()
         if mode_str not in ALLOWED_CONSUMPTION_MODES:
@@ -261,7 +269,7 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
                 f"invalid consumption_mode '{mode_str}' (allowed: {sorted(ALLOWED_CONSUMPTION_MODES)})",
             )
         elif mode_str in {"live_state", "hybrid"} and (
-            not isinstance(default_ttl_hours, (int, float)) or isinstance(default_ttl_hours, bool) or default_ttl_hours <= 0
+            type(default_ttl_hours) is not int or not 1 <= default_ttl_hours <= 2160
         ):
             record(
                 "consumption_mode_contract",
@@ -296,6 +304,9 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
                 sec_issues.append(f"path traversal in action '{act.get('id')}': {tok}")
     for item in sorted(pdir.rglob("*")):
         rel = item.relative_to(pdir)
+        if item.is_symlink():
+            sec_issues.append(f"{rel}: symlink is not a release file")
+            continue
         if any(part in SKIP_DIRS for part in rel.parts) or not item.is_file():
             continue
         if item.suffix.lower() in TEXT_SUFFIXES and item.stat().st_size <= 2 * 1024 * 1024:
@@ -348,7 +359,9 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
                 cmd.append(t)
 
             env = {
-                **os.environ,
+                **{k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT") if k in os.environ},
+                "HOME": str(tmp_hub),
+                "RAW_MEMORY_PLUGIN_STATE_DIR": str(tmp_hub / "state"),
                 "RAW_MEMORY_WORKBENCH_URL": sandbox.base_url,
                 "RAW_MEMORY_DATA_DIR": str(tmp_hub),
                 "RAW_MEMORY_PLUGIN_DIR": str(pdir),
@@ -466,7 +479,36 @@ def cmd_verify(single_id: Optional[str]) -> int:
     return 0 if all_ok else 1
 
 
+def release_files(pdir: Path, version: str, fixtures: List[str]) -> List[Path]:
+    """Validate a reviewed, finite release set and refuse version overrides or linked payloads."""
+    manifest = json.loads((pdir / "manifest.json").read_text(encoding="utf-8"))
+    if manifest["version"] != version or manifest["id"] != pdir.name:
+        raise ValueError(f"Release set and embedded manifest disagree for {pdir.name}")
+    files = ["README.md", "manifest.json", "scripts/sync.py", "scripts/rm_plugin_sdk.py", *fixtures]
+    if not fixtures or len(set(files)) != len(files):
+        raise ValueError("Missing or duplicate synthetic fixtures")
+    for name in fixtures:
+        if not re.fullmatch(r"fixtures/[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            raise ValueError("Invalid fixture name")
+    paths = [pdir / rel for rel in sorted(files)]
+    if any(not p.is_file() or p.resolve() != p or p.stat().st_size > 2 * 1024 * 1024 for p in paths):
+        raise ValueError(f"Unsafe or missing release file in {pdir.name}")
+    return paths
+
+
 def cmd_pack(version_override: Optional[str], repo_url: str) -> int:
+    release = json.loads((REPO_ROOT / "release-set.json").read_text(encoding="utf-8"))
+    version = version_override or release["version"]
+    if version != release["version"] or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Version must match release-set.json")
+    index = {path.name: path for path in discover_plugins()}
+    members = {}
+    for pid, fixtures in sorted(release["plugins"].items()):
+        if pid not in index or index[pid].is_symlink():
+            raise ValueError(f"Unknown release plugin: {pid}")
+        members[index[pid]] = release_files(index[pid], version, fixtures)
+    if not members:
+        raise ValueError("No release plugins selected")
     if cmd_verify(None) != 0:
         print("Aborting pack: conformance verification failed.", file=sys.stderr)
         return 1
@@ -475,20 +517,19 @@ def cmd_pack(version_override: Optional[str], repo_url: str) -> int:
     sha_lines: List[str] = []
     registry_entries: List[Dict[str, Any]] = []
 
-    for pdir in discover_plugins():
+    for pdir, paths in members.items():
         manifest = json.loads((pdir / "manifest.json").read_text(encoding="utf-8"))
         pid = manifest["id"]
-        ver = version_override or manifest["version"]
+        ver = manifest["version"]
         archive_name = f"{pid}-v{ver}.rmplugin"
         out_path = DIST_DIR / archive_name
 
         with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for item in sorted(pdir.rglob("*")):
+            for item in paths:
                 rel = item.relative_to(pdir)
-                if any(part in SKIP_DIRS for part in rel.parts) or item.name == ".DS_Store" or not item.is_file():
-                    continue
                 # Deterministic zip timestamp for reproducible hashes
                 zi = zipfile.ZipInfo(filename=rel.as_posix(), date_time=(2026, 1, 1, 0, 0, 0))
+                zi.create_system = 3
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 if item.suffix == ".sh":
                     zi.external_attr = 0o100755 << 16
@@ -515,8 +556,8 @@ def cmd_pack(version_override: Optional[str], repo_url: str) -> int:
             "download_url": f"{repo_url.rstrip('/')}/releases/download/{tag}/{archive_name}",
             "sha256": digest,
         }
-        if manifest.get("consumption_mode"):
-            entry["consumption_mode"] = manifest["consumption_mode"]
+        for key in ("schema_version", "consumption_mode", "max_body_chars", "rate_cap_per_sync"):
+            entry[key] = manifest[key]
         if manifest.get("default_ttl_hours") is not None:
             entry["default_ttl_hours"] = manifest["default_ttl_hours"]
         registry_entries.append(entry)
@@ -537,8 +578,8 @@ def main() -> int:
     sub.add_parser("sync-sdk", help="Vendor sdk/rm_plugin_sdk.py into every plugin's scripts/")
     p_ver = sub.add_parser("verify", help="Run conformance verification on plugins")
     p_ver.add_argument("--plugin", default=None, help="Verify only one plugin id")
-    p_pack = sub.add_parser("pack", help="Verify and pack all plugins into dist/*.rmplugin + SHA256SUMS")
-    p_pack.add_argument("--version", default=None, help="Release version override")
+    p_pack = sub.add_parser("pack", help="Verify all plugins and pack release-set.json into dist/")
+    p_pack.add_argument("--version", default=None, help="Require the selected release version (never relabel an archive)")
     p_pack.add_argument(
         "--repo",
         default="https://github.com/BENZEMA216/rawmemory-connectors",

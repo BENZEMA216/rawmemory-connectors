@@ -1,0 +1,15 @@
+{
+  "version": "0.2.0",
+  "plugins": {
+    "rawmemory-connector-apple-calendar": [
+      "fixtures/sample.ics"
+    ],
+    "rawmemory-connector-github": [
+      "fixtures/github_sample.json"
+    ],
+    "rawmemory-connector-obsidian": [
+      "fixtures/architecture-rfc.md",
+      "fixtures/conformance-checklist.md"
+    ]
+  }
+}

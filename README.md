@@ -33,3 +33,9 @@ Every pull request runs `.github/workflows/conformance.yml` across **Python 3.9+
 - **3-pass update & 2-pass idempotency proof** (`pass2_created == 0`, `pass2_updated == 0` on unchanged re-sync; `updated += 1` when `content_hash` changes)
 
 See [PLUGIN_RULES.md](PLUGIN_RULES.md) for the complete contributor guide.
+
+## Preparing the 0.2.0 candidate
+
+Run `make verify`, `make verify-core` and `make pack`. All six source directories run through conformance. Only the three reviewed entries in `release-set.json` are eligible for packaging. The version must match the embedded manifest. Each candidate contains two runtime scripts, its README, its manifest and the listed synthetic fixtures. Compare the archive hashes with a second build using the same toolchain, then use the exact verified bytes for any release.
+
+A successful sync requires a 2xx response and a complete, nonnegative accounting of each item. The SDK rejects non-loopback destinations, redirects, malformed pause files and partial receipts. Logs omit HTTP error bodies. The checkpoint uses the state directory supplied by the host when available.

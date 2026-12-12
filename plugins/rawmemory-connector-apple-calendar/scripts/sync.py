@@ -16,7 +16,9 @@ import platform
 import re
 import shutil
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -90,16 +92,35 @@ def parse_ics_file(path: Path) -> List[Dict[str, Any]]:
             continue
         prop, val = line.split(":", 1)
         key = prop.split(";", 1)[0].strip().upper()
-        if key in {"UID", "SUMMARY", "DESCRIPTION", "LOCATION", "DTSTART", "DTEND", "STATUS", "URL"}:
+        if key in {"UID", "SUMMARY", "DESCRIPTION", "LOCATION", "DTSTART", "DTEND", "STATUS", "URL",
+                   "RECURRENCE-ID", "RRULE", "SEQUENCE"}:
             current[key] = _unescape_ics(val)
+            for param in prop.split(";")[1:]:
+                name, _, value = param.partition("=")
+                if name.upper() == "TZID":
+                    current[key + "_TZID"] = value.strip('"')
     return events
 
 
-def parse_ics_timestamp(val: str, fallback_ms: int) -> int:
-    s = re.sub(r"[^0-9TZ-]", "", val or "")
-    if not s:
+def parse_ics_timestamp(val: str, fallback_ms: int, tzid: str = "") -> int:
+    """Keep ISO offsets and fractions. A DATE represents local midnight, never epoch seconds."""
+    text = str(val or "").strip()
+    if not text:
         return fallback_ms
-    return parse_iso_to_ms(s, fallback_ms)
+    try:
+        if re.fullmatch(r"\d{8}", text):
+            dt = datetime.strptime(text, "%Y%m%d")
+        elif re.fullmatch(r"\d{8}T\d{6}Z?", text):
+            dt = datetime.strptime(text.rstrip("Z"), "%Y%m%dT%H%M%S")
+            if text.endswith("Z"):
+                dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+        if dt.tzinfo is None and tzid:
+            dt = dt.replace(tzinfo=ZoneInfo(tzid))
+        return int(dt.timestamp() * 1000)
+    except (ValueError, OverflowError, OSError, ZoneInfoNotFoundError):
+        return fallback_ms
 
 
 def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict[str, Any]], Optional[str]]:
@@ -199,6 +220,7 @@ def build_cal_event(
     raw: Dict[str, Any],
     *,
     now_override: Optional[int] = None,
+    first_starts: Optional[Dict[str, int]] = None,
 ) -> Optional[Dict[str, Any]]:
     summary = str(raw.get("SUMMARY") or "").strip()
     desc = str(raw.get("DESCRIPTION") or "").strip()
@@ -208,14 +230,31 @@ def build_cal_event(
     if summary.lower() in _CAL_PLACEHOLDER_SUMMARIES and not desc and not loc:
         return None
     now = now_override if now_override is not None else now_ms()
-    t_start = parse_ics_timestamp(str(raw.get("DTSTART") or ""), now)
+    start_raw = str(raw.get("DTSTART") or raw.get("RECURRENCE-ID") or "")
+    tzid = str(raw.get("DTSTART_TZID") or raw.get("RECURRENCE-ID_TZID") or "")
+    t_start = parse_ics_timestamp(start_raw, 0, tzid)
+    if t_start <= 0:
+        return None
     t_end_raw = str(raw.get("DTEND") or "")
-    t_end = parse_ics_timestamp(t_end_raw, t_start) if t_end_raw else None
+    if not t_end_raw and re.fullmatch(r"\d{8}", start_raw):
+        t_end_raw = (datetime.strptime(start_raw, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
+    t_end = parse_ics_timestamp(t_end_raw, t_start, str(raw.get("DTEND_TZID") or tzid)) if t_end_raw else None
     if t_end is not None and t_end < t_start:
         t_end = t_start
     cal_name = str(raw.get("_calendar") or "Calendar").strip()
     status = str(raw.get("STATUS") or "confirmed").strip().lower()
     uid = str(raw.get("UID") or "").strip() or sha256_text(f"{cal_name}|{summary}|{t_start}")[:24]
+
+    # Carry forward the first 0.1-compatible ID on reschedule. Recurring overrides
+    # identify the original occurrence even when its new start is a different day.
+    occurrence = str(raw.get("RECURRENCE-ID") or "").strip()
+    stable_start = t_start
+    if occurrence:
+        stable_start = parse_ics_timestamp(occurrence, 0, str(raw.get("RECURRENCE-ID_TZID") or tzid))
+        if stable_start <= 0:
+            return None
+    elif first_starts is not None and not raw.get("RRULE") and not raw.get("_series"):
+        stable_start = first_starts.setdefault(sha256_text(uid), t_start)
 
     effective_end = t_end if t_end is not None else (t_start + ONE_HOUR_MS)
     if status == "cancelled":
@@ -236,7 +275,7 @@ def build_cal_event(
         t_start=t_start,
         t_end=t_end,
         valid_until=valid_until,
-        source_id=f"cal:{uid}:{t_start}",
+        source_id=f"cal:{uid}:{stable_start}",
         title=summary or "Calendar Event",
         text="\n\n".join(lines),
         project=cal_name,
@@ -301,11 +340,15 @@ def main() -> int:
 
     events: List[Dict[str, Any]] = []
     notes: List[str] = []
+    saved = {} if rt.is_fixture_mode else rt.load_checkpoint().get("first_starts")
+    first_starts = {
+        k: v for k, v in saved.items() if type(v) is int and v > 0
+    } if isinstance(saved, dict) else {}
 
     if rt.is_fixture_mode:
         for ics_path in iter_files_limited(rt.fixture_dir, [".ics"], max_files=50):
             for raw in parse_ics_file(ics_path):
-                ev = build_cal_event(rt, raw)
+                ev = build_cal_event(rt, raw, first_starts=first_starts)
                 if ev is not None:
                     events.append(ev)
         ingest = rt.post_events(events)
@@ -326,26 +369,29 @@ def main() -> int:
     for root in ics_roots:
         for ics_path in iter_files_limited(root, [".ics"], max_files=200):
             for raw in parse_ics_file(ics_path):
-                ev = build_cal_event(rt, raw)
+                ev = build_cal_event(rt, raw, first_starts=first_starts)
                 if ev is not None:
                     events.append(ev)
                     ics_count += 1
 
     # 2. Optional macOS Apple Calendar JXA
     jxa_cal_count = 0
-    if bool(cfg.get("use_apple_calendar_jxa", True)):
+    if cfg.get("use_apple_calendar_jxa", True) is True:
         raw_evs, note = query_macos_calendar_jxa(days_back, days_ahead)
         if note:
             notes.append(note)
+        uids = [entry.get("UID") for entry in raw_evs]
         for raw in raw_evs:
-            ev = build_cal_event(rt, raw)
+            if raw.get("UID") and uids.count(raw["UID"]) > 1:
+                raw["_series"] = True
+            ev = build_cal_event(rt, raw, first_starts=first_starts)
             if ev is not None:
                 events.append(ev)
                 jxa_cal_count += 1
 
     # 3. Optional macOS Apple Reminders JXA
     rem_count = 0
-    if bool(cfg.get("include_reminders", False)):
+    if cfg.get("include_reminders", False) is True:
         raw_rems, note = query_macos_reminders_jxa()
         if note:
             notes.append(note)
@@ -356,7 +402,10 @@ def main() -> int:
                 rem_count += 1
 
     ingest = rt.post_events(events)
-    rt.save_checkpoint({"last_sync_ms": now_ms(), "ics": ics_count, "jxa_cal": jxa_cal_count, "reminders": rem_count})
+    rt.save_checkpoint({
+        "last_sync_ms": now_ms(), "ics": ics_count, "jxa_cal": jxa_cal_count, "reminders": rem_count,
+        "first_starts": first_starts,
+    })
     rt.emit_summary(
         status="ok",
         ingest=ingest,

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "rawmemory-connector-obsidian",
   "name": "Obsidian 笔记连接器",
   "version": "0.2.0",
@@ -12,6 +12,8 @@
   "source_namespace": "notes.obsidian",
   "icon": "doc",
   "default_privacy": "shareable",
+  "max_body_chars": 120000,
+  "rate_cap_per_sync": 2000,
   "consumption_mode": "narrative",
   "ui_views": [
     "raw_stream"
