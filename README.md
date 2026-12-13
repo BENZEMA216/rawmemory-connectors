@@ -1,6 +1,32 @@
-# Raw Memory Community Connectors
+<p align="center">
+  <a href="https://github.com/BENZEMA216/rawmemory-connectors">
+    <img src="assets/rawmemory-connectors-banner.png" alt="Raw Memory Community Connectors — Independent .rmplugin Ecosystem" width="100%" />
+  </a>
+</p>
 
-Independent community-maintained data source connector plugins (`.rmplugin`) for [Raw Memory](https://github.com/rawmemory/context-instrumentality-project), keeping the core workbench 100% neutral and lightweight.
+<h1 align="center">Raw Memory Community Connectors</h1>
+
+<p align="center">
+  <strong>Independent community-maintained data source plugins (<code>.rmplugin</code>) for <a href="https://github.com/rawmemory/raw-memory">Raw Memory</a>.</strong><br />
+  Physically isolated from the core workbench to keep Raw Memory 100% neutral, lightweight, and auditable.
+</p>
+
+<p align="center">
+  <a href="https://github.com/BENZEMA216/rawmemory-connectors/actions/workflows/conformance.yml"><img src="https://github.com/BENZEMA216/rawmemory-connectors/actions/workflows/conformance.yml/badge.svg" alt="Conformance CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
+  <a href="https://github.com/BENZEMA216/rawmemory-connectors/releases"><img src="https://img.shields.io/github/v/release/BENZEMA216/rawmemory-connectors?label=release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/ecosystem-Independent%20Community-f59e0b.svg" alt="Independent Community" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/rawmemory">Raw Memory Org</a> ·
+  <a href="https://github.com/rawmemory/raw-memory">Raw Memory Core</a> ·
+  <a href="https://github.com/BENZEMA216/rawmemory-connectors-registry">Community Registry</a> ·
+  <a href="PLUGIN_RULES.md">Plugin Rules</a> ·
+  <a href="https://github.com/BENZEMA216/rawmemory-connectors/releases">Releases</a>
+</p>
+
+---
 
 ## Flagship v2 Connectors (`v0.2.0` · Context Contract)
 
@@ -43,3 +69,13 @@ A successful sync requires a 2xx response and a complete, nonnegative accounting
 ### Health and retries
 
 An empty response can be successful. An unsuccessful source query returns `degraded` even when some records were delivered. The GitHub connector checks all enabled queries, including reviews. The notes connector keeps independent offsets for available vaults and reports missing, inaccessible or timed out selections. Reminders and calendar cancellations use [the existing event identity](plugins/rawmemory-connector-apple-calendar/README.md#updates-and-completion). Only acknowledged writes advance delivery checkpoints.
+
+---
+
+## Ecosystem Boundary & Related Repositories
+
+| Repository | Trust Boundary | Role |
+| :--- | :---: | :--- |
+| **[rawmemory/raw-memory](https://github.com/rawmemory/raw-memory)** | Official Core | Local-first personal memory engine, `Raw Memory.app`, CLI/MCP &amp; `.rmplugin` SDK |
+| **[BENZEMA216/rawmemory-connectors](https://github.com/BENZEMA216/rawmemory-connectors)** | Independent Community | Core community plugins (Obsidian, GitHub, Apple Calendar) + Conformance CI *(you are here)* |
+| **[BENZEMA216/rawmemory-connectors-registry](https://github.com/BENZEMA216/rawmemory-connectors-registry)** | Independent Community | Subscribable `registry.json` catalog with automated SHA-256 verification |
