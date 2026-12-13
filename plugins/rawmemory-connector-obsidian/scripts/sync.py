@@ -21,10 +21,12 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
+    decode_text,
     is_low_signal_empty,
     now_ms,
     parse_csv_list,
@@ -36,7 +38,8 @@ PLUGIN_ID = "rawmemory-connector-obsidian"
 SOURCE_NS = "notes.obsidian"
 DEFAULT_PRIVACY = "shareable"
 
-WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
+WIKILINK_RE = re.compile(r"!?\[\[([^\[\]|#\n]+)(#[^\[\]|\n]*)?(?:\|([^\[\]\n]*))?\]\]")
+CALLOUT_RE = re.compile(r"^(\s*>+\s*)\[![\w-]+\][+-]?\s*")
 INLINE_TAG_RE = re.compile(r"(?:^|[\s(])#([A-Za-z0-9_\-/\u4e00-\u9fff]{1,48})")
 H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 DEFAULT_EXCLUDES = {
@@ -98,7 +101,7 @@ def discover_vaults(configured_paths: List[str]) -> List[Tuple[str, Path]]:
     def _add(p: Path) -> None:
         raw_str = os.path.expanduser(str(p))
         key = os.path.normpath(raw_str)
-        if not key or key in seen:
+        if not os.path.isabs(key) or key in seen:
             return
         seen.add(key)
         path_obj = Path(key)
@@ -124,12 +127,14 @@ def discover_vaults(configured_paths: List[str]) -> List[Tuple[str, Path]]:
         if not cfg_file.is_file():
             continue
         try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            data = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                continue
             vaults = data.get("vaults") or {}
             if isinstance(vaults, dict):
                 for entry in vaults.values():
-                    if isinstance(entry, dict) and entry.get("path"):
-                        _add(Path(str(entry["path"])))
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                        _add(Path(entry["path"]))
         except (OSError, ValueError):
             continue
     return found
@@ -165,7 +170,7 @@ def parse_frontmatter(raw_text: str) -> Tuple[Dict[str, Any], str]:
             val = v.strip()
             if not val:
                 current_list_key = key
-                meta.setdefault(key, [])
+                meta[key] = []
             elif val.startswith("[") and val.endswith("]"):
                 current_list_key = None
                 meta[key] = [x.strip().strip("'\"") for x in val[1:-1].split(",") if x.strip()]
@@ -173,8 +178,34 @@ def parse_frontmatter(raw_text: str) -> Tuple[Dict[str, Any], str]:
                 current_list_key = None
                 meta[key] = val.strip("'\"")
 
+    if not meta:
+        return {}, raw_text
     body = "\n".join(lines[end_idx + 1 :]).lstrip("\n")
     return meta, body
+
+
+def clean_markdown(body: str) -> Tuple[str, List[str]]:
+    """Keep display labels in prose and collect link targets separately. Preserve fenced examples."""
+    links = set()
+
+    def label(match):
+        target = match[1].strip()
+        if target:
+            links.add(target)
+        return (match[3] or "").strip() or target + (match[2] or "")
+
+    lines = []
+    fence = ""
+    for line in body.splitlines():
+        marker = line.lstrip()[:3]
+        if marker in ("~~~", "```"):
+            if not fence or marker == fence:
+                fence = "" if fence else marker
+        elif not fence:
+            line = CALLOUT_RE.sub(r"\1", line)
+            line = WIKILINK_RE.sub(label, line)
+        lines.append(line)
+    return "\n".join(lines), sorted(links)[:40]
 
 
 SF_DATALESS = 0x40000000  # macOS APFS / FileProvider cloud-evicted placeholder
@@ -327,7 +358,7 @@ def build_note_event(
             raw = handle.read(2 * 1024 * 1024 + 1)
             if len(raw) != st.st_size:
                 return None
-            raw_text = raw.decode("utf-8", errors="replace")
+            raw_text = decode_text(raw)
     except (OSError, RuntimeError, ValueError):
         return None
     if not raw_text.strip():
@@ -337,6 +368,7 @@ def build_note_event(
     if _is_template_frontmatter(meta):
         return None
 
+    body, wikilinks = clean_markdown(body)
     h1_match = H1_RE.search(body)
     title = str(meta.get("title") or (h1_match.group(1) if h1_match else md_path.stem)).strip()
     if is_low_signal_empty(title, body):
@@ -351,7 +383,6 @@ def build_note_event(
     tags.extend(m.group(1) for m in INLINE_TAG_RE.finditer(body))
     sorted_tags = sorted({t.strip() for t in tags if t.strip()})
 
-    wikilinks = sorted({m.group(1).strip() for m in WIKILINK_RE.finditer(body) if m.group(1).strip()})[:40]
     anchors = [f"vault:{vault_name}", *[f"tag:{t}" for t in sorted_tags[:20]], *[f"link:{w}" for w in wikilinks[:20]]]
 
     folder = Path(rel).parent.as_posix()
@@ -376,7 +407,7 @@ def build_note_event(
         extra_content={"wikilinks": wikilinks, "path": rel},
         context={"vault": vault_name, "folder": folder, "path": rel, "char_len": len(body)},
         anchors=anchors,
-        locator=f"obsidian://open?vault={vault_name}&file={rel}",
+        locator=f"obsidian://open?vault={quote(vault_name, safe='')}&file={quote(rel)}",
         content_hash_extra={"tags": sorted_tags, "wikilinks": wikilinks},
     )
 
@@ -467,6 +498,10 @@ def main() -> int:
             if type(offset) is not int or offset < 0:
                 offset = 0
             rows, warn = scan_vault_isolated(vdir, exclude, page_size + 1, timeout_s=4.0, offset=offset)
+            if not warn and offset and not rows:
+                # The vault shrank since the last page. Resume from its current head immediately.
+                offset = 0
+                rows, warn = scan_vault_isolated(vdir, exclude, page_size + 1, timeout_s=4.0)
             if warn:
                 skipped_vaults += 1
                 degraded = True
@@ -483,6 +518,9 @@ def main() -> int:
     consumed: Dict[Path, int] = {}
     seen_mtimes: Dict[str, int] = dict(ckpt.get("seen_mtimes") or {}) if isinstance(ckpt.get("seen_mtimes"), dict) else {}
     seen_hashes: Dict[str, str] = dict(ckpt.get("seen_hashes") or {}) if isinstance(ckpt.get("seen_hashes"), dict) else {}
+    if ckpt.get("parser_version") != 2:
+        # Re-parse older pages once, including previously garbled text with an unchanged mtime.
+        seen_mtimes.clear()
 
     events: List[Dict[str, Any]] = []
     skipped_unchanged = 0
@@ -529,6 +567,7 @@ def main() -> int:
         rt.save_checkpoint({
             "last_sync_ms": ckpt.get("last_sync_ms", 0) if degraded else now_ms(),
             "seen_mtimes": seen_mtimes, "seen_hashes": seen_hashes,
+            "parser_version": 2,
             "offsets": offsets, "bindings": bindings, "next_vault": turn,
         })
 

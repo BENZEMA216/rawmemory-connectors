@@ -23,7 +23,6 @@
     "github_pull_requests",
     "github_reviewed_prs",
     "github_issues",
-    "github_discussions",
     "github_starred_repos",
     "content_hash_updates",
     "ttl_live_state"

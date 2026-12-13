@@ -33,7 +33,7 @@
 | Plugin ID | Source Namespace | Mode | TTL | Default Privacy | Upstream Mechanism |
 | --- | --- | --- | --- | --- | --- |
 | `rawmemory-connector-obsidian` | `notes.obsidian` | `narrative` | — | `shareable` | Local Obsidian vaults (`obsidian.json`) + YAML frontmatter, `#tags`, `[[wiki-links]]`, noise filter & `content_hash` updates |
-| `rawmemory-connector-github` | `dev.github` | `hybrid` | `336h` | `shareable` | Official local `gh` CLI (authored/reviewed PRs, issues, discussions, starred repos) with open/closed `valid_until` TTL |
+| `rawmemory-connector-github` | `dev.github` | `hybrid` | `336h` | `shareable` | Official local `gh` CLI (authored/reviewed PRs, issues, starred repos) with open/closed `valid_until` TTL |
 | `rawmemory-connector-apple-calendar` | `calendar.local` | `live_state` | `336h` | `shareable` | Local `.ics` folders + macOS Calendar/Reminders JXA (`osascript`) with `valid_until = t_end + 2h` live context expiration |
 
 Additional legacy v0.1.x connectors (`rawmemory-connector-lark`, `rawmemory-connector-things`, `rawmemory-connector-mail`) remain in `plugins/` for conformance compatibility.

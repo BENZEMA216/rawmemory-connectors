@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -60,7 +61,13 @@ def _work_item_valid_until(state: str, t_start: int, item: Dict[str, Any], now: 
         closed_raw = item.get("closedAt") or item.get("mergedAt") or item.get("updatedAt") or item.get("createdAt")
         closed_ms = parse_iso_to_ms(closed_raw, now)
         return min(closed_ms, now - 1000)
+    # Rolling freshness is metadata. It must not alter the content fingerprint.
     return max(t_start, now) + TTL_14D_MS
+
+
+def _work_time(rt: PluginRuntime, item: Dict[str, Any], sid: str, now: int) -> int:
+    return (parse_iso_to_ms(item.get("updatedAt"), 0) or parse_iso_to_ms(item.get("createdAt"), 0)
+            or rt.first_seen_ms(sid, now))
 
 
 def build_pr_events(
@@ -81,8 +88,8 @@ def build_pr_events(
         state = str(it.get("state") or "open").strip().lower()
         body = str(it.get("body") or "").strip()
         url = str(it.get("url") or it.get("html_url") or "").strip()
-        t_start = parse_iso_to_ms(it.get("updatedAt") or it.get("createdAt"), now)
         sid = f"gh:pr:{repo}#{num}" if repo and num is not None else f"gh:pr:{sha256_text(url or title)[:24]}"
+        t_start = _work_time(rt, it, sid, now)
         labels = sorted(set(_label_names(it)))
         item_role = str(it.get("role") or role).strip().lower() or "authored"
         text = f"[{repo} #{num} · {state}] {title}" + (f"\n\n{body}" if body else "")
@@ -129,8 +136,8 @@ def build_issue_events(
         state = str(it.get("state") or "open").strip().lower()
         body = str(it.get("body") or "").strip()
         url = str(it.get("url") or it.get("html_url") or "").strip()
-        t_start = parse_iso_to_ms(it.get("updatedAt") or it.get("createdAt"), now)
         sid = f"gh:issue:{repo}#{num}" if repo and num is not None else f"gh:issue:{sha256_text(url or title)[:24]}"
+        t_start = _work_time(rt, it, sid, now)
         labels = sorted(set(_label_names(it)))
         text = f"[{repo} #{num} · {state}] {title}" + (f"\n\n{body}" if body else "")
         if is_low_signal_empty(title, text):
@@ -178,13 +185,13 @@ def build_discussion_events(
         body = str(it.get("body") or "").strip()
         url = str(it.get("url") or it.get("html_url") or "").strip()
         cat = it.get("category")
-        category = str(cat.get("name") if isinstance(cat, dict) else (cat or "")).strip()
-        t_start = parse_iso_to_ms(it.get("updatedAt") or it.get("createdAt"), now)
+        category = str((cat.get("name") if isinstance(cat, dict) else cat) or "").strip()
         sid = (
             f"gh:discussion:{repo}#{num}"
             if repo and num is not None
             else f"gh:discussion:{sha256_text(url or title)[:24]}"
         )
+        t_start = _work_time(rt, it, sid, now)
         labels = sorted(set(_label_names(it)))
         text = f"[{repo} discussion #{num} · {state}] {title}" + (f"\n\n{body}" if body else "")
         if is_low_signal_empty(title, text):
@@ -258,14 +265,30 @@ def build_star_events(
     return out
 
 
-def _gh_json(args: List[str], timeout_s: float = 15.0) -> Any:
-    rc, out, _ = run_cmd_safe(["gh", *args], timeout_s=timeout_s)
-    if rc != 0 or not out.strip():
-        return None
+def _gh_json(args: List[str], timeout_s: float = 15.0, *, executor=None) -> Any:
+    """Submit in a stable order. Return only rows or a fixed error code, never CLI output."""
+    if executor is not None:
+        return executor.submit(_gh_json, args, timeout_s)
+    rc, out, err = run_cmd_safe(["gh", *args], timeout_s=timeout_s)
+    if rc != 0:
+        error = err.lower()
+        if rc == 124:
+            return "timeout"
+        if "rate limit" in error or "http 429" in error:
+            return "rate_limited"
+        if rc == 4 or any(s in error for s in ("gh auth login", "http 401", "bad credentials",
+                                               "not logged", "authentication required", "requires authentication")):
+            return "auth_required"
+        if "http 403" in error:
+            return "permission_denied"
+        return "unavailable"
     try:
-        return json.loads(out)
+        rows = json.loads(out)
+        if isinstance(rows, list) and all(isinstance(r, dict) for r in rows):
+            return rows
     except ValueError:
-        return None
+        pass
+    return "invalid_response"
 
 
 def main() -> int:
@@ -307,93 +330,47 @@ def main() -> int:
     except ValueError:
         limit = 30
 
-    counts = {"prs": 0, "reviewed_prs": 0, "issues": 0, "stars": 0}
-    seen_pr_ids: set = set()
-    if bool(cfg.get("sync_prs", True)):
-        prs = _gh_json(
-            [
-                "search",
-                "prs",
-                "--author",
-                "@me",
-                "--sort",
-                "updated",
-                "--limit",
-                str(limit),
-                "--json",
-                "number,title,body,state,url,updatedAt,createdAt,closedAt,repository,labels",
-            ]
-        )
-        if isinstance(prs, list):
-            evs = build_pr_events(rt, prs, role="authored")
-            for ev in evs:
-                seen_pr_ids.add(ev["provenance"]["source_id"])
-            events.extend(evs)
-            counts["prs"] = len(evs)
-        else:
-            notes.append("prs_unavailable")
-
-        reviewed = _gh_json(
-            [
-                "search",
-                "prs",
-                "--reviewed-by",
-                "@me",
-                "--sort",
-                "updated",
-                "--limit",
-                str(limit),
-                "--json",
-                "number,title,body,state,url,updatedAt,createdAt,closedAt,repository,labels",
-            ]
-        )
-        if isinstance(reviewed, list):
-            rev_evs = [
-                ev
-                for ev in build_pr_events(rt, reviewed, role="reviewed")
-                if ev["provenance"]["source_id"] not in seen_pr_ids
-            ]
-            events.extend(rev_evs)
-            counts["reviewed_prs"] = len(rev_evs)
-        else:
-            notes.append("reviewed_prs_unavailable")
-
-    if bool(cfg.get("sync_issues", True)):
-        issues = _gh_json(
-            [
-                "search",
-                "issues",
-                "--author",
-                "@me",
-                "--sort",
-                "updated",
-                "--limit",
-                str(limit),
-                "--json",
-                "number,title,body,state,url,updatedAt,createdAt,closedAt,repository,labels",
-            ]
-        )
-        if isinstance(issues, list):
-            evs = build_issue_events(rt, issues)
-            events.extend(evs)
-            counts["issues"] = len(evs)
-        else:
-            notes.append("issues_unavailable")
-
     checkpoint = rt.load_checkpoint()
     known_stars = checkpoint.get("star_times")
     star_times = {
         k: v for k, v in known_stars.items() if type(v) is int and v > 0
     } if isinstance(known_stars, dict) else {}
-    if bool(cfg.get("sync_stars", True)):
-        stars = _gh_json(["api", f"user/starred?per_page={limit}&sort=created&direction=desc",
-                          "-H", "Accept: application/vnd.github.star+json"])
-        if isinstance(stars, list):
-            evs = build_star_events(rt, stars, first_seen=star_times)
-            events.extend(evs)
-            counts["stars"] = len(evs)
+    counts = {"prs": 0, "reviewed_prs": 0, "issues": 0, "stars": 0}
+    queries = {}
+    options = ["@me", "--sort", "updated", "--limit", str(limit), "--json",
+               "number,title,body,state,url,updatedAt,createdAt,closedAt,repository,labels"]
+    if cfg.get("sync_prs") is True:
+        queries["prs"] = ["search", "prs", "--author", *options]
+        queries["reviewed_prs"] = ["search", "prs", "--reviewed-by", *options]
+    if cfg.get("sync_issues") is True:
+        queries["issues"] = ["search", "issues", "--author", *options]
+    if cfg.get("sync_stars") is True:
+        queries["stars"] = ["api", f"user/starred?per_page={limit}&sort=created&direction=desc",
+                            "-H", "Accept: application/vnd.github.star+json"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = {name: _gh_json(args, executor=pool) for name, args in queries.items()}
+    # Resolve in query order so authored PRs always win over duplicate reviews.
+    seen_pr_ids: set = set()
+    for name, result in pending.items():
+        rows = result.result() if isinstance(result, Future) else result
+        if not isinstance(rows, list):
+            notes.append(f"{name}_{rows or 'unavailable'}")
+            continue
+        if name in {"prs", "reviewed_prs"}:
+            role = "authored" if name == "prs" else "reviewed"
+            evs = []
+            for ev in build_pr_events(rt, rows, role=role):
+                sid = ev["provenance"]["source_id"]
+                if sid not in seen_pr_ids:
+                    seen_pr_ids.add(sid)
+                    evs.append(ev)
+        elif name == "issues":
+            evs = build_issue_events(rt, rows)
         else:
-            notes.append("stars_unavailable")
+            evs = build_star_events(rt, rows, first_seen=star_times)
+        events.extend(evs)
+        counts[name] = len(evs)
 
     ingest = rt.post_events(events)
     rt.save_checkpoint({
