@@ -569,11 +569,14 @@ def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
         raise
 
 
-def run_cmd_safe(cmd: Sequence[str], timeout_s: float = 15.0) -> Tuple[int, str, str]:
+def run_cmd_safe(
+    cmd: Sequence[str], timeout_s: float = 15.0, *, stdin_text: Optional[str] = None
+) -> Tuple[int, str, str]:
     """Run an external CLI safely with a strict timeout; never hangs on dialogs."""
     try:
         proc = subprocess.run(
             list(cmd),
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=timeout_s,

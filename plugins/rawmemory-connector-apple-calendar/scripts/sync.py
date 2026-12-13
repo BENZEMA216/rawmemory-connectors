@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import platform
 import re
+import stat
 import shutil
 import sys
 from datetime import datetime, timedelta, timezone
@@ -68,6 +69,11 @@ def _unescape_ics(val: str) -> str:
 def parse_ics_file(path: Path) -> List[Dict[str, Any]]:
     """Minimal pure-stdlib RFC 5545 VEVENT parser."""
     try:
+        st = path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_size > 8 * 1024 * 1024
+                or getattr(st, "st_flags", 0) & 0x40000000
+                or (st.st_size > 0 and getattr(st, "st_blocks", 1) == 0)):
+            return []
         raw = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return []
@@ -75,15 +81,33 @@ def parse_ics_file(path: Path) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
     current: Optional[Dict[str, str]] = None
 
+    method = ""
+    depth = 0
     for line in _unfold_ics_lines(raw):
-        if line.startswith("X-WR-CALNAME:"):
+        boundary = line.upper()
+        if current is None and boundary.startswith("METHOD:"):
+            method = boundary.split(":", 1)[1].strip()
+            continue
+        if boundary == "END:VCALENDAR":
+            method = ""
+            continue
+        if current is None and boundary.startswith("X-WR-CALNAME:"):
             cal_name = _unescape_ics(line.split(":", 1)[1]) or cal_name
             continue
-        if line == "BEGIN:VEVENT":
+        if boundary == "BEGIN:VEVENT":
             current = {}
+            depth = 0
             continue
-        if line == "END:VEVENT":
+        if current is not None and boundary.startswith("BEGIN:"):
+            depth += 1
+        if depth:
+            if boundary.startswith("END:"):
+                depth -= 1
+            continue
+        if boundary == "END:VEVENT":
             if current is not None:
+                if method == "CANCEL":
+                    current["STATUS"] = "cancelled"
                 current.setdefault("_calendar", cal_name)
                 events.append(current)
             current = None
@@ -93,7 +117,7 @@ def parse_ics_file(path: Path) -> List[Dict[str, Any]]:
         prop, val = line.split(":", 1)
         key = prop.split(";", 1)[0].strip().upper()
         if key in {"UID", "SUMMARY", "DESCRIPTION", "LOCATION", "DTSTART", "DTEND", "STATUS", "URL",
-                   "RECURRENCE-ID", "RRULE", "SEQUENCE"}:
+                   "RECURRENCE-ID", "RRULE", "SEQUENCE", "DTSTAMP", "LAST-MODIFIED"}:
             current[key] = _unescape_ics(val)
             for param in prop.split(";")[1:]:
                 name, _, value = param.partition("=")
@@ -133,6 +157,7 @@ def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict
     const startWin = new Date(now.getTime() - {days_back} * 86400000);
     const endWin = new Date(now.getTime() + {days_ahead} * 86400000);
     const out = [];
+    let incomplete = false;
     const cals = app.calendars();
     for (let i = 0; i < cals.length && out.length < 300; i++) {{
       const cal = cals[i];
@@ -146,12 +171,15 @@ def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict
             {{ startDate: {{ _lessThanEquals: endWin }} }}
           ]
         }})();
-      }} catch (e) {{ continue; }}
+      }} catch (e) {{ incomplete = true; continue; }}
       for (let j = 0; j < evs.length && out.length < 300; j++) {{
         const ev = evs[j];
         try {{
           out.push({{
             UID: String(ev.uid() || ""),
+            STATUS: String(ev.status() || "confirmed").toLowerCase(),
+            SEQUENCE: Number(ev.sequence() || 0),
+            DTSTAMP: ev.stampDate() ? ev.stampDate().toISOString() : "",
             SUMMARY: String(ev.summary() || ""),
             DESCRIPTION: String(ev.description() || ""),
             LOCATION: String(ev.location() || ""),
@@ -159,10 +187,10 @@ def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict
             DTEND: ev.endDate() ? ev.endDate().toISOString() : "",
             _calendar: calName
           }});
-        }} catch (e) {{}}
+        }} catch (e) {{ incomplete = true; }}
       }}
     }}
-    JSON.stringify(out);
+    JSON.stringify({{items: out, incomplete: incomplete || out.length >= 300}});
     """
     rc, stdout, _ = run_cmd_safe(["osascript", "-l", "JavaScript", "-e", jxa], timeout_s=12.0)
     if rc == 124:
@@ -170,47 +198,77 @@ def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict
     if rc != 0:
         return [], f"apple_calendar_jxa_unavailable(rc={rc})"
     try:
-        parsed = json.loads(stdout.strip() or "[]")
-        return [x for x in parsed if isinstance(x, dict)], None
+        return _read_jxa_result(stdout, "apple_calendar")
     except ValueError:
         return [], "apple_calendar_jxa_parse_error"
 
 
-def query_macos_reminders_jxa() -> Tuple[List[Dict[str, Any]], Optional[str]]:
+def _read_jxa_result(stdout: str, prefix: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    data = json.loads(stdout)
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise ValueError("Invalid result")
+    return items, f"{prefix}_jxa_partial" if data.get("incomplete") else None
+
+
+def query_macos_reminders_jxa(
+    pending: Optional[List[str]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     if platform.system() != "Darwin" or not shutil.which("osascript"):
-        return [], None
+        return [], "apple_reminders_jxa_unavailable"
+    # Never interpolate local identifiers into JXA or process arguments.
+    # Only verify completion for reminders acknowledged on an earlier poll.
     jxa = """
+    ObjC.import("Foundation");
+    const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+    const known = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
     const app = Application("Reminders");
     const out = [];
+    const opened = new Set();
+    let incomplete = false;
+    function collect(r, listName, completed) {
+      const id = String(r.id() || "");
+      if (!id) { incomplete = true; return; }
+      const when = completed ? r.completionDate() : null;
+      out.push({
+        id: id, name: String(r.name() || ""), body: String(r.body() || ""),
+        due: r.dueDate() ? r.dueDate().toISOString() : "",
+        created: r.creationDate() ? r.creationDate().toISOString() : "",
+        list: listName, completed: completed, completedAt: when ? when.toISOString() : ""
+      });
+      opened.add(id);
+    }
     const lists = app.lists();
     for (let i = 0; i < lists.length && out.length < 200; i++) {
       const lst = lists[i];
       let listName = "Reminders";
-      try { listName = lst.name(); } catch (e) {}
+      try { listName = lst.name(); } catch (e) { incomplete = true; }
       let rems = [];
-      try { rems = lst.reminders.whose({ completed: false })(); } catch (e) { continue; }
+      try { rems = lst.reminders.whose({ completed: false })(); }
+      catch (e) { incomplete = true; continue; }
       for (let j = 0; j < rems.length && out.length < 200; j++) {
-        const r = rems[j];
-        try {
-          out.push({
-            id: String(r.id() || ""),
-            name: String(r.name() || ""),
-            body: String(r.body() || ""),
-            due: r.dueDate() ? r.dueDate().toISOString() : "",
-            created: r.creationDate() ? r.creationDate().toISOString() : "",
-            list: listName
-          });
-        } catch (e) {}
+        try { collect(rems[j], listName, false); } catch (e) { incomplete = true; }
       }
     }
-    JSON.stringify(out);
+    if (out.length >= 200) incomplete = true;
+    for (const id of known) {
+      if (opened.has(id)) continue;
+      try {
+        const item = app.reminders.byId(id);
+        if (!item.exists() || !item.completed()) continue;
+        collect(item, item.container().name(), true);
+      } catch (e) { incomplete = true; }
+    }
+    JSON.stringify({items: out, incomplete: incomplete});
     """
-    rc, stdout, _ = run_cmd_safe(["osascript", "-l", "JavaScript", "-e", jxa], timeout_s=12.0)
+    rc, stdout, _ = run_cmd_safe(
+        ["osascript", "-l", "JavaScript", "-e", jxa], timeout_s=12.0,
+        stdin_text=json.dumps(pending or []),
+    )
     if rc != 0:
         return [], f"apple_reminders_jxa_unavailable(rc={rc})"
     try:
-        parsed = json.loads(stdout.strip() or "[]")
-        return [x for x in parsed if isinstance(x, dict)], None
+        return _read_jxa_result(stdout, "apple_reminders")
     except ValueError:
         return [], "apple_reminders_jxa_parse_error"
 
@@ -225,6 +283,10 @@ def build_cal_event(
     summary = str(raw.get("SUMMARY") or "").strip()
     desc = str(raw.get("DESCRIPTION") or "").strip()
     loc = str(raw.get("LOCATION") or "").strip()
+    status = str(raw.get("STATUS") or "confirmed").strip().lower()
+    if status in {"cancelled", "canceled"}:
+        status = "cancelled"
+        summary = summary or "Cancelled event"
     if not summary and not desc:
         return None
     if summary.lower() in _CAL_PLACEHOLDER_SUMMARIES and not desc and not loc:
@@ -233,6 +295,9 @@ def build_cal_event(
     start_raw = str(raw.get("DTSTART") or raw.get("RECURRENCE-ID") or "")
     tzid = str(raw.get("DTSTART_TZID") or raw.get("RECURRENCE-ID_TZID") or "")
     t_start = parse_ics_timestamp(start_raw, 0, tzid)
+    known_start = raw.get("_known_start")
+    if not start_raw and status == "cancelled" and type(known_start) is int:
+        t_start = known_start
     if t_start <= 0:
         return None
     t_end_raw = str(raw.get("DTEND") or "")
@@ -242,14 +307,15 @@ def build_cal_event(
     if t_end is not None and t_end < t_start:
         t_end = t_start
     cal_name = str(raw.get("_calendar") or "Calendar").strip()
-    status = str(raw.get("STATUS") or "confirmed").strip().lower()
     uid = str(raw.get("UID") or "").strip() or sha256_text(f"{cal_name}|{summary}|{t_start}")[:24]
 
     # Carry forward the first 0.1-compatible ID on reschedule. Recurring overrides
     # identify the original occurrence even when its new start is a different day.
     occurrence = str(raw.get("RECURRENCE-ID") or "").strip()
     stable_start = t_start
-    if occurrence:
+    if type(known_start) is int and status == "cancelled":
+        stable_start = known_start
+    elif occurrence:
         stable_start = parse_ics_timestamp(occurrence, 0, str(raw.get("RECURRENCE-ID_TZID") or tzid))
         if stable_start <= 0:
             return None
@@ -275,7 +341,7 @@ def build_cal_event(
         t_start=t_start,
         t_end=t_end,
         valid_until=valid_until,
-        source_id=f"cal:{uid}:{stable_start}",
+        source_id=f"cal:{uid if len(uid) <= 448 else sha256_text(uid)}:{stable_start}",
         title=summary or "Calendar Event",
         text="\n\n".join(lines),
         project=cal_name,
@@ -287,6 +353,60 @@ def build_cal_event(
         locator=str(raw.get("URL") or "") or None,
         content_hash_extra={"calendar": cal_name, "location": loc, "status": status},
     )
+
+
+def fold_events(
+    rt: PluginRuntime,
+    records: List[Dict[str, Any]],
+    first_starts: Dict[str, int],
+    versions: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Choose one event per occurrence, even when files arrive out of order.
+
+    RFC 5546 section 3.2.5 permits cancellations with no summary or start date.
+    Resolve those against the original UID and previously observed instances.
+    Store only hashes, occurrence times and version numbers in the checkpoint.
+    """
+    selected: Dict[str, Dict[str, Any]] = {}
+
+    def is_cancelled(raw: Dict[str, Any]) -> bool:
+        return str(raw.get("STATUS") or "").strip().lower() in {"cancelled", "canceled"}
+
+    # First discover IDs from ordinary invitations, then apply cancellations
+    # by sequence and stamp. A higher revision can reopen a cancelled event.
+    for raw in sorted(records, key=is_cancelled):
+        uid = str(raw.get("UID") or "").strip()
+        uid_key = sha256_text(uid)
+        cancelled = is_cancelled(raw)
+        seq = str(raw.get("SEQUENCE") or "0").strip()
+        if not re.fullmatch(r"[0-9]{1,10}", seq):
+            continue
+        stamp = parse_ics_timestamp(str(raw.get("DTSTAMP") or raw.get("LAST-MODIFIED") or ""), 0)
+        rank = [int(seq), stamp, int(cancelled)]
+        saved = versions.get(uid_key) if uid else None
+        slots = saved if isinstance(saved, dict) else {}
+        updates = [raw]
+        if uid and cancelled and not raw.get("RECURRENCE-ID"):
+            known = {int(slot) for slot in slots if re.fullmatch(r"[0-9]{1,16}", slot)}
+            if uid_key in first_starts:
+                known.add(first_starts[uid_key])
+            if known:
+                updates = [dict(raw, _known_start=start) for start in sorted(known)]
+        for update in updates:
+            event = build_cal_event(rt, update, first_starts=first_starts)
+            if event is None:
+                continue
+            source_id = event["provenance"]["source_id"]
+            if uid:
+                slot = source_id.rsplit(":", 1)[-1]
+                previous = slots.get(slot)
+                if (isinstance(previous, list) and len(previous) == 3
+                        and all(type(n) is int for n in previous) and rank < previous):
+                    continue
+                slots[slot] = rank
+                versions[uid_key] = slots
+            selected[source_id] = event
+    return list(selected.values())
 
 
 def build_reminder_event(
@@ -307,8 +427,11 @@ def build_reminder_event(
     lst = str(raw.get("list") or "Reminders").strip()
     rid = str(raw.get("id") or "").strip() or sha256_text(f"{lst}|{name}")[:24]
     text = name + (f"\n\n{body}" if body else "")
-    valid_until = max(t_start, now) + TTL_14D_MS
-    signal_hint = "high" if due_raw else "normal"
+    completed = raw.get("completed") is True
+    valid_until = (min(now-1000, parse_iso_to_ms(raw.get("completedAt"), now))
+                   if completed else max(t_start, now) + TTL_14D_MS)
+    signal_hint = "low" if completed else ("high" if due_raw else "normal")
+    state = {"status": "completed"} if completed else {}
     return rt.make_event(
         kind="reminder",
         t_start=t_start,
@@ -320,9 +443,9 @@ def build_reminder_event(
         project_hint=lst,
         signal_hint=signal_hint,
         tags=["reminder", lst],
-        context={"list": lst, "due": due_raw},
+        context={"list": lst, "due": due_raw, **state},
         anchors=[f"reminder:{lst}"],
-        content_hash_extra={"list": lst, "due": due_raw},
+        content_hash_extra={"list": lst, "due": due_raw, **state},
     )
 
 
@@ -340,17 +463,24 @@ def main() -> int:
 
     events: List[Dict[str, Any]] = []
     notes: List[str] = []
-    saved = {} if rt.is_fixture_mode else rt.load_checkpoint().get("first_starts")
+    checkpoint = {} if rt.is_fixture_mode else rt.load_checkpoint()
+    saved = checkpoint.get("first_starts")
+    previous = checkpoint.get("open_reminders")
+    poll_time = now_ms()
+    open_ids = {
+        k: v for k, v in previous.items() if isinstance(k, str) and k and type(v) is int and v > poll_time
+    } if isinstance(previous, dict) else {}
     first_starts = {
         k: v for k, v in saved.items() if type(v) is int and v > 0
     } if isinstance(saved, dict) else {}
 
+    records: List[Dict[str, Any]] = []
+    versions = checkpoint.get("calendar_versions")
+    versions = versions if isinstance(versions, dict) else {}
     if rt.is_fixture_mode:
         for ics_path in iter_files_limited(rt.fixture_dir, [".ics"], max_files=50):
-            for raw in parse_ics_file(ics_path):
-                ev = build_cal_event(rt, raw, first_starts=first_starts)
-                if ev is not None:
-                    events.append(ev)
+            records.extend(parse_ics_file(ics_path))
+        events = fold_events(rt, records, first_starts, versions)
         ingest = rt.post_events(events)
         rt.emit_summary(status="ok", ingest=ingest)
         return 0
@@ -365,14 +495,16 @@ def main() -> int:
     ics_roots = [rt.data_dir / "inbox" / "calendar"]
     for raw_dir in parse_csv_list(cfg.get("ics_dirs")):
         ics_roots.append(Path(raw_dir).expanduser())
-    ics_count = 0
-    for root in ics_roots:
-        for ics_path in iter_files_limited(root, [".ics"], max_files=200):
-            for raw in parse_ics_file(ics_path):
-                ev = build_cal_event(rt, raw, first_starts=first_starts)
-                if ev is not None:
-                    events.append(ev)
-                    ics_count += 1
+    for i, root in enumerate(ics_roots):
+        if i and (root.is_symlink() or not root.is_dir()):
+            notes.append("ics_directory_unavailable")
+            continue
+        for n, ics_path in enumerate(iter_files_limited(root, [".ics"], max_files=201)):
+            if n >= 200:
+                notes.append("ics_scan_budget_reached")
+                break
+            records.extend(parse_ics_file(ics_path))
+    ics_count = len(records)
 
     # 2. Optional macOS Apple Calendar JXA
     jxa_cal_count = 0
@@ -384,30 +516,47 @@ def main() -> int:
         for raw in raw_evs:
             if raw.get("UID") and uids.count(raw["UID"]) > 1:
                 raw["_series"] = True
-            ev = build_cal_event(rt, raw, first_starts=first_starts)
-            if ev is not None:
-                events.append(ev)
-                jxa_cal_count += 1
+            records.append(raw)
+            jxa_cal_count += 1
+    events = fold_events(rt, records, first_starts, versions)
 
     # 3. Optional macOS Apple Reminders JXA
     rem_count = 0
+    reminder_offset = checkpoint.get("reminder_offset")
+    if type(reminder_offset) is not int or reminder_offset < 0:
+        reminder_offset = 0
     if cfg.get("include_reminders", False) is True:
-        raw_rems, note = query_macos_reminders_jxa()
+        waiting = sorted(open_ids)
+        if len(waiting) > 200:
+            reminder_offset %= len(waiting)
+            waiting = waiting[reminder_offset:] + waiting[:reminder_offset]
+            reminder_offset = (reminder_offset + 200) % len(waiting)
+            notes.append("reminder_completion_budget_reached")
+        raw_rems, note = query_macos_reminders_jxa(waiting[:200])
         if note:
             notes.append(note)
         for raw in raw_rems:
+            rid = str(raw.get("id") or "").strip()
+            if raw.get("completed") is True and rid not in open_ids:
+                continue
             ev = build_reminder_event(rt, raw)
             if ev is not None:
                 events.append(ev)
                 rem_count += 1
+                if rid and raw.get("completed") is True:
+                    open_ids.pop(rid, None)
+                elif rid:
+                    open_ids[rid] = ev["valid_until"]
 
     ingest = rt.post_events(events)
     rt.save_checkpoint({
-        "last_sync_ms": now_ms(), "ics": ics_count, "jxa_cal": jxa_cal_count, "reminders": rem_count,
-        "first_starts": first_starts,
+        "last_sync_ms": checkpoint.get("last_sync_ms", 0) if notes else now_ms(),
+        "ics": ics_count, "jxa_cal": jxa_cal_count, "reminders": rem_count,
+        "first_starts": first_starts, "calendar_versions": versions,
+        "open_reminders": open_ids, "reminder_offset": reminder_offset,
     })
     rt.emit_summary(
-        status="ok",
+        status="degraded" if notes else "ok",
         ingest=ingest,
         notes=notes,
         extra={"counts": {"ics": ics_count, "apple_calendar": jxa_cal_count, "reminders": rem_count}},

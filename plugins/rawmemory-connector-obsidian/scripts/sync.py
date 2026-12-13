@@ -391,7 +391,10 @@ def main() -> int:
 
     if args.scan_vault:
         excl = set(parse_csv_list(args.exclude)) | DEFAULT_EXCLUDES
-        items = scan_vault_notes_direct(Path(args.scan_vault), excl, max(1, min(5000, args.max_files)), max(0, args.offset))
+        root = Path(args.scan_vault)
+        if root.is_symlink() or not root.is_dir() or not os.access(root, os.R_OK | os.X_OK):
+            return 2
+        items = scan_vault_notes_direct(root, excl, max(1, min(5000, args.max_files)), max(0, args.offset))
         print(json.dumps([[m, r] for m, r in items], ensure_ascii=False))
         return 0
 
@@ -417,6 +420,7 @@ def main() -> int:
     pages: Dict[Path, Tuple[str, int, int, bool]] = {}
     candidates: List[Tuple[float, str, Path, str]] = []
     notes_msg: List[str] = []
+    degraded = False
     turn = ckpt.get("next_vault", 0)
     if type(turn) is not int or turn < 0:
         turn = 0
@@ -436,7 +440,7 @@ def main() -> int:
         vaults = discover_vaults(configured)
         if not vaults:
             rt.emit_summary(
-                status="no_vaults_found",
+                status="degraded",
                 ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
                 notes=["未检测到 Obsidian Vault；请在插件设置中填写 vault_paths。"],
             )
@@ -455,6 +459,7 @@ def main() -> int:
         page_size = max(64, max_files)
         for vname, vdir in vaults:
             if time.monotonic() - t0 > 14.0:
+                degraded = True
                 notes_msg.append("scan_time_budget_reached")
                 break
             key = sha256_text(identities[vdir])
@@ -464,6 +469,7 @@ def main() -> int:
             rows, warn = scan_vault_isolated(vdir, exclude, page_size + 1, timeout_s=4.0, offset=offset)
             if warn:
                 skipped_vaults += 1
+                degraded = True
                 notes_msg.append(warn)
                 continue
             ok_vaults += 1
@@ -485,6 +491,7 @@ def main() -> int:
         if len(events) >= max_files:
             break
         if not rt.is_fixture_mode and time.monotonic() - t0 > 20.0:
+            degraded = True
             notes_msg.append("ingest_time_budget_reached (再次点击同步将继续增量补齐剩余笔记)")
             break
         consumed[vdir] = consumed.get(vdir, 0) + 1
@@ -520,12 +527,13 @@ def main() -> int:
             used = consumed.get(root, 0)
             offsets[key] = offset + used if more or used < available else 0
         rt.save_checkpoint({
-            "last_sync_ms": now_ms(), "seen_mtimes": seen_mtimes, "seen_hashes": seen_hashes,
+            "last_sync_ms": ckpt.get("last_sync_ms", 0) if degraded else now_ms(),
+            "seen_mtimes": seen_mtimes, "seen_hashes": seen_hashes,
             "offsets": offsets, "bindings": bindings, "next_vault": turn,
         })
 
     rt.emit_summary(
-        status="ok",
+        status="degraded" if degraded else "ok",
         ingest=ingest,
         notes=notes_msg,
         extra={

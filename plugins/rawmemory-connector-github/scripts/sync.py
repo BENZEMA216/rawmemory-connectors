@@ -216,10 +216,13 @@ def build_star_events(
     items: List[Dict[str, Any]],
     *,
     now_override: Optional[int] = None,
+    first_seen: Optional[Dict[str, int]] = None,
 ) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     now = now_override if now_override is not None else now_ms()
-    for it in items:
+    seen = first_seen if first_seen is not None else {}
+    for item in items:
+        it = item.get("repo") if isinstance(item.get("repo"), dict) else item
         full_name = str(it.get("full_name") or "").strip()
         if not full_name:
             continue
@@ -227,7 +230,11 @@ def build_star_events(
         lang = str(it.get("language") or "").strip()
         url = str(it.get("html_url") or f"https://github.com/{full_name}").strip()
         topics = sorted({str(t).strip() for t in (it.get("topics") or []) if str(t).strip()})[:10]
-        t_start = parse_iso_to_ms(it.get("pushed_at") or it.get("updated_at"), now)
+        # A repository push or edit is not a new bookmark by its reader.
+        key = sha256_text(full_name.casefold())
+        stamped = parse_iso_to_ms(item.get("starred_at"), 0)
+        t_start = stamped if stamped > 0 else seen.setdefault(key, now)
+        seen[key] = t_start
         tags = ["github", "star", *([lang] if lang else []), *topics]
         text = f"{full_name}" + (f" ({lang})" if lang else "") + (f"\n\n{desc}" if desc else "")
         out.append(
@@ -241,7 +248,8 @@ def build_star_events(
                 project_hint=full_name,
                 signal_hint="low",
                 tags=tags,
-                context={"repo": full_name, "language": lang, "url": url},
+                context={"repo": full_name, "language": lang, "url": url,
+                         "time_basis": "starred_at" if stamped > 0 else "first_seen"},
                 anchors=[f"repo:{full_name}"],
                 locator=url,
                 content_hash_extra={"language": lang, "topics": topics},
@@ -280,7 +288,8 @@ def main() -> int:
         events.extend(build_pr_events(rt, sample.get("reviewed_prs") or [], role="reviewed"))
         events.extend(build_issue_events(rt, sample.get("issues") or []))
         events.extend(build_discussion_events(rt, sample.get("discussions") or []))
-        events.extend(build_star_events(rt, sample.get("stars") or []))
+        fixture_time = int((rt.fixture_dir / "github_sample.json").stat().st_mtime * 1000)
+        events.extend(build_star_events(rt, sample.get("stars") or [], now_override=fixture_time))
         ingest = rt.post_events(events)
         rt.emit_summary(status="ok", ingest=ingest)
         return 0
@@ -346,6 +355,8 @@ def main() -> int:
             ]
             events.extend(rev_evs)
             counts["reviewed_prs"] = len(rev_evs)
+        else:
+            notes.append("reviewed_prs_unavailable")
 
     if bool(cfg.get("sync_issues", True)):
         issues = _gh_json(
@@ -369,18 +380,27 @@ def main() -> int:
         else:
             notes.append("issues_unavailable")
 
+    checkpoint = rt.load_checkpoint()
+    known_stars = checkpoint.get("star_times")
+    star_times = {
+        k: v for k, v in known_stars.items() if type(v) is int and v > 0
+    } if isinstance(known_stars, dict) else {}
     if bool(cfg.get("sync_stars", True)):
-        stars = _gh_json(["api", f"user/starred?per_page={limit}&sort=created&direction=desc"])
+        stars = _gh_json(["api", f"user/starred?per_page={limit}&sort=created&direction=desc",
+                          "-H", "Accept: application/vnd.github.star+json"])
         if isinstance(stars, list):
-            evs = build_star_events(rt, stars)
+            evs = build_star_events(rt, stars, first_seen=star_times)
             events.extend(evs)
             counts["stars"] = len(evs)
         else:
             notes.append("stars_unavailable")
 
     ingest = rt.post_events(events)
-    rt.save_checkpoint({"last_sync_ms": now_ms(), "counts": counts})
-    rt.emit_summary(status="ok", ingest=ingest, notes=notes, extra={"counts": counts})
+    rt.save_checkpoint({
+        "last_sync_ms": checkpoint.get("last_sync_ms", 0) if notes else now_ms(),
+        "counts": counts, "star_times": dict(sorted(star_times.items(), key=lambda p: -p[1])[:1000]),
+    })
+    rt.emit_summary(status="degraded" if notes else "ok", ingest=ingest, notes=notes, extra={"counts": counts})
     return 0
 
 
