@@ -11,6 +11,7 @@ Upgraded for v2 Context Contract (`consumption_mode: live_state`, `default_ttl_h
 
 from __future__ import annotations
 
+import calendar
 import json
 import platform
 import re
@@ -25,7 +26,6 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
-    is_low_signal_empty,
     iter_files_limited,
     now_ms,
     parse_csv_list,
@@ -79,7 +79,7 @@ def parse_ics_file(path: Path) -> List[Dict[str, Any]]:
         return []
     cal_name = path.stem
     events: List[Dict[str, Any]] = []
-    current: Optional[Dict[str, str]] = None
+    current: Optional[Dict[str, Any]] = None
 
     method = ""
     depth = 0
@@ -116,6 +116,10 @@ def parse_ics_file(path: Path) -> List[Dict[str, Any]]:
             continue
         prop, val = line.split(":", 1)
         key = prop.split(";", 1)[0].strip().upper()
+        if key == "EXDATE":
+            zone = next((p[5:].strip('"') for p in prop.split(";")[1:] if p.upper().startswith("TZID=")), "")
+            current.setdefault("EXDATE", []).extend((date, zone) for date in val.split(","))
+            continue
         if key in {"UID", "SUMMARY", "DESCRIPTION", "LOCATION", "DTSTART", "DTEND", "STATUS", "URL",
                    "RECURRENCE-ID", "RRULE", "SEQUENCE", "DTSTAMP", "LAST-MODIFIED"}:
             current[key] = _unescape_ics(val)
@@ -126,25 +130,135 @@ def parse_ics_file(path: Path) -> List[Dict[str, Any]]:
     return events
 
 
+def _ics_datetime(val: str, tzid: str = "") -> datetime:
+    text = str(val or "").strip()
+    if re.fullmatch(r"\d{8}", text):
+        dt = datetime.strptime(text, "%Y%m%d")
+    elif re.fullmatch(r"\d{8}T\d{6}Z?", text):
+        dt = datetime.strptime(text.rstrip("Z"), "%Y%m%dT%H%M%S")
+        if text.endswith("Z"):
+            dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    return dt.replace(tzinfo=ZoneInfo(tzid)) if dt.tzinfo is None and tzid else dt
+
+
 def parse_ics_timestamp(val: str, fallback_ms: int, tzid: str = "") -> int:
     """Keep ISO offsets and fractions. A DATE represents local midnight, never epoch seconds."""
-    text = str(val or "").strip()
-    if not text:
-        return fallback_ms
     try:
-        if re.fullmatch(r"\d{8}", text):
-            dt = datetime.strptime(text, "%Y%m%d")
-        elif re.fullmatch(r"\d{8}T\d{6}Z?", text):
-            dt = datetime.strptime(text.rstrip("Z"), "%Y%m%dT%H%M%S")
-            if text.endswith("Z"):
-                dt = dt.replace(tzinfo=timezone.utc)
-        else:
-            dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-        if dt.tzinfo is None and tzid:
-            dt = dt.replace(tzinfo=ZoneInfo(tzid))
-        return int(dt.timestamp() * 1000)
+        return int(_ics_datetime(val, tzid).timestamp() * 1000)
     except (ValueError, OverflowError, OSError, ZoneInfoNotFoundError):
         return fallback_ms
+
+
+_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+
+
+def _occurrences(raw: Dict[str, Any], low: int, high: int) -> List[Dict[str, Any]]:
+    """Expand a bounded subset of RFC 5545 in wall time, preserving the original duration."""
+    rule = str(raw["RRULE"]).strip().upper().removeprefix("RRULE:")
+    parts = dict(pair.split("=", 1) for pair in rule.rstrip(";").split(";"))
+    freq = parts.pop("FREQ", "")
+    step = int(parts.pop("INTERVAL", "1"))
+    count = int(parts.pop("COUNT")) if "COUNT" in parts else None
+    zone = raw.get("DTSTART_TZID", "")
+    first = _ics_datetime(raw["DTSTART"], zone)
+    if raw.get("_local"):  # Calendar.app exports JS Dates in UTC, but repeats in local time.
+        first = datetime.fromtimestamp(first.timestamp())
+    if "UNTIL" in parts:
+        high = min(high, int(_ics_datetime(parts.pop("UNTIL"), zone).timestamp() * 1000))
+    week_start = _WEEKDAYS.index(parts.pop("WKST", "MO"))
+    days = {_WEEKDAYS.index(d) for d in parts.pop("BYDAY").split(",")} if "BYDAY" in parts else set()
+    month_days = {int(d) for d in parts.pop("BYMONTHDAY").split(",")} if "BYMONTHDAY" in parts else set()
+    months = {int(m) for m in parts.pop("BYMONTH").split(",")} if "BYMONTH" in parts else set()
+    if (parts or freq not in {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"} or step < 1
+            or (count is not None and count < 1)
+            or (freq == "WEEKLY" and month_days) or any(not 1 <= abs(d) <= 31 for d in month_days)
+            or any(not 1 <= m <= 12 for m in months)):
+        raise ValueError("Unsupported recurrence")
+    if freq == "WEEKLY" and not days:
+        days = {first.weekday()}
+    if freq in {"MONTHLY", "YEARLY"} and not days and not month_days:
+        month_days = {first.day}
+        if freq == "YEARLY" and not months:
+            months = {first.month}
+
+    excluded = {int(_ics_datetime(d, tz or zone).timestamp() * 1000) for d, tz in raw.get("EXDATE", [])}
+    duration = None
+    if raw.get("DTEND"):
+        end = _ics_datetime(raw["DTEND"], raw.get("DTEND_TZID") or zone)
+        duration = timedelta(seconds=end.timestamp() - first.timestamp())
+    all_day = raw.get("_all_day") or len(raw["DTSTART"]) == 8
+    if all_day:
+        duration = timedelta(days=max(1, round(duration.total_seconds() / 86400))) if duration else timedelta(days=1)
+
+    start_day = datetime.fromtimestamp(low / 1000, first.tzinfo).date()
+    final_day = datetime.fromtimestamp(high / 1000, first.tzinfo).date()
+    # Only a COUNT rule has to count occurrences before the window.
+    offset = 0 if count is not None else max(0, (start_day - first.date()).days)
+    last = (final_day - first.date()).days
+    if last - offset > 36600:
+        raise ValueError("Recurrence count scan too large")
+    result = []
+    for index in range(offset, last + 1):
+        if count == 0:
+            break
+        date = first + timedelta(days=index)
+        period = {"DAILY": index, "WEEKLY": (index + (first.weekday() - week_start) % 7) // 7,
+                  "MONTHLY": (date.year - first.year) * 12 + date.month - first.month,
+                  "YEARLY": date.year - first.year}[freq]
+        if (period % step or (months and date.month not in months) or (days and date.weekday() not in days)
+                or (month_days and date.day not in month_days
+                    and date.day - calendar.monthrange(date.year, date.month)[1] - 1 not in month_days)):
+            continue
+        stamp = date.timestamp()
+        if datetime.fromtimestamp(stamp, date.tzinfo) != date:  # skipped DST hour
+            continue
+        when = int(stamp * 1000)
+        if when > high:
+            break
+        if count is not None:
+            count -= 1  # EXDATE subtracts from the already counted recurrence set.
+        if when < low or when in excluded:
+            continue
+        event = dict(raw, DTSTART=date.isoformat(), _series=True)
+        if duration is not None:
+            end = date + duration if all_day else datetime.fromtimestamp(stamp + duration.total_seconds(), date.tzinfo)
+            event["DTEND"] = end.isoformat()
+            # The computed local end inherits the start zone, not a differently zoned original DTEND.
+            event.pop("DTEND_TZID", None)
+        result.append(event)
+    return result
+
+
+def expand_recurrences(
+    records: List[Dict[str, Any]], days_back: int, days_ahead: int, notes: List[str],
+    *, now: Optional[int] = None, limit: int = 9000,
+) -> List[Dict[str, Any]]:
+    now = now_ms() if now is None else now
+    low, high = now - days_back * 86400000, now + days_ahead * 86400000
+    # Reserve space for all explicit records, especially cancellations and exceptions.
+    events, masters = [], []
+    for raw in records:
+        cancelled = str(raw.get("STATUS")).strip().lower() in {"cancelled", "canceled"}
+        if not raw.get("RRULE") or raw.get("RECURRENCE-ID") or cancelled:
+            events.append(raw)
+        else:
+            masters.append(raw)
+    for raw in masters:
+        try:
+            items = _occurrences(raw, low, high)
+        except (KeyError, ValueError, OverflowError, OSError, ZoneInfoNotFoundError):
+            if "calendar_recurrence_unsupported" not in notes:
+                notes.append("calendar_recurrence_unsupported")
+            start = parse_ics_timestamp(raw.get("DTSTART"), 0, raw.get("DTSTART_TZID", ""))
+            items = [raw] if low <= start <= high else []
+        if len(events) + len(items) > limit:
+            notes.append("calendar_recurrence_budget_reached")
+            events.extend(items[:max(0, limit - len(events))])
+            break
+        events.extend(items)
+    return events
 
 
 def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict[str, Any]], Optional[str]]:
@@ -158,11 +272,16 @@ def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict
     const endWin = new Date(now.getTime() + {days_ahead} * 86400000);
     const out = [];
     let incomplete = false;
+    function read(ev, prop, fallback = "") {{
+      try {{ return ev[prop]() || fallback; }} catch (e) {{ return fallback; }}
+    }}
+    function iso(date) {{
+      return date instanceof Date && isFinite(date.getTime()) ? date.toISOString() : "";
+    }}
     const cals = app.calendars();
     for (let i = 0; i < cals.length && out.length < 300; i++) {{
       const cal = cals[i];
-      let calName = "Calendar";
-      try {{ calName = cal.name(); }} catch (e) {{}}
+      const calName = read(cal, "name", "Calendar");
       let evs = [];
       try {{
         evs = cal.events.whose({{
@@ -171,20 +290,38 @@ def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict
             {{ startDate: {{ _lessThanEquals: endWin }} }}
           ]
         }})();
-      }} catch (e) {{ incomplete = true; continue; }}
+      }} catch (e) {{ incomplete = true; }}
+      const recent = evs.length;
+      // Calendar returns series masters by their original start date.
+      if (out.length + recent < 300) {{
+        try {{
+          const older = cal.events.whose({{_and: [
+            {{startDate: {{_lessThan: startWin}}}}, {{recurrence: {{_contains: "FREQ="}}}}
+          ]}})();
+          evs = evs.concat(older);
+        }} catch (e) {{ incomplete = true; }}
+      }}
       for (let j = 0; j < evs.length && out.length < 300; j++) {{
         const ev = evs[j];
         try {{
+          const rule = String(read(ev, "recurrence"));
+          const start = read(ev, "startDate");
+          if (!iso(start)) {{ incomplete = true; continue; }}
+          if (j >= recent && (!rule || start >= startWin)) continue;
+          const excluded = rule ? read(ev, "excludedDates", []) : [];
           out.push({{
-            UID: String(ev.uid() || ""),
-            STATUS: String(ev.status() || "confirmed").toLowerCase(),
-            SEQUENCE: Number(ev.sequence() || 0),
-            DTSTAMP: ev.stampDate() ? ev.stampDate().toISOString() : "",
-            SUMMARY: String(ev.summary() || ""),
-            DESCRIPTION: String(ev.description() || ""),
-            LOCATION: String(ev.location() || ""),
-            DTSTART: ev.startDate() ? ev.startDate().toISOString() : "",
-            DTEND: ev.endDate() ? ev.endDate().toISOString() : "",
+            UID: String(read(ev, "uid")),
+            STATUS: String(read(ev, "status", "confirmed")).toLowerCase(),
+            SEQUENCE: Number(read(ev, "sequence", 0)),
+            DTSTAMP: iso(read(ev, "stampDate")),
+            SUMMARY: String(read(ev, "summary")),
+            DESCRIPTION: String(read(ev, "description")),
+            LOCATION: String(read(ev, "location")),
+            DTSTART: iso(start),
+            DTEND: iso(read(ev, "endDate")),
+            RRULE: rule,
+            EXDATE: excluded.map(iso).filter(Boolean).map(d => [d, ""]),
+            _local: true, _all_day: rule && read(ev, "alldayEvent", false),
             _calendar: calName
           }});
         }} catch (e) {{ incomplete = true; }}
@@ -198,7 +335,10 @@ def query_macos_calendar_jxa(days_back: int, days_ahead: int) -> Tuple[List[Dict
     if rc != 0:
         return [], f"apple_calendar_jxa_unavailable(rc={rc})"
     try:
-        return _read_jxa_result(stdout, "apple_calendar")
+        items, note = _read_jxa_result(stdout, "apple_calendar")
+        notes = [note] if note else []
+        events = expand_recurrences(items, days_back, days_ahead, notes, limit=300)
+        return events, notes[0] if notes else None
     except ValueError:
         return [], "apple_calendar_jxa_parse_error"
 
@@ -226,14 +366,19 @@ def query_macos_reminders_jxa(
     const out = [];
     const opened = new Set();
     let incomplete = false;
+    function optional(r, prop) {
+      try { return r[prop]() || ""; } catch (e) { return ""; }
+    }
     function collect(r, listName, completed) {
       const id = String(r.id() || "");
       if (!id) { incomplete = true; return; }
-      const when = completed ? r.completionDate() : null;
+      const when = completed ? optional(r, "completionDate") : null;
+      const due = optional(r, "dueDate");
+      const created = optional(r, "creationDate");
       out.push({
-        id: id, name: String(r.name() || ""), body: String(r.body() || ""),
-        due: r.dueDate() ? r.dueDate().toISOString() : "",
-        created: r.creationDate() ? r.creationDate().toISOString() : "",
+        id: id, name: String(optional(r, "name")), body: String(optional(r, "body")),
+        due: due ? due.toISOString() : "",
+        created: created ? created.toISOString() : "",
         list: listName, completed: completed, completedAt: when ? when.toISOString() : ""
       });
       opened.add(id);
@@ -374,7 +519,7 @@ def fold_events(
 
     # First discover IDs from ordinary invitations, then apply cancellations
     # by sequence and stamp. A higher revision can reopen a cancelled event.
-    for raw in sorted(records, key=is_cancelled):
+    for raw in sorted(records, key=lambda r: (is_cancelled(r), bool(r.get("RECURRENCE-ID")))):
         uid = str(raw.get("UID") or "").strip()
         uid_key = sha256_text(uid)
         cancelled = is_cancelled(raw)
@@ -423,9 +568,10 @@ def build_reminder_event(
         return None
     now = now_override if now_override is not None else now_ms()
     due_raw = str(raw.get("due") or "").strip()
-    t_start = parse_iso_to_ms(due_raw or raw.get("created"), now)
     lst = str(raw.get("list") or "Reminders").strip()
     rid = str(raw.get("id") or "").strip() or sha256_text(f"{lst}|{name}")[:24]
+    t_start = (parse_iso_to_ms(due_raw, 0) or parse_iso_to_ms(raw.get("created"), 0)
+               or rt.first_seen_ms(f"rem:{rid}", now))
     text = name + (f"\n\n{body}" if body else "")
     completed = raw.get("completed") is True
     valid_until = (min(now-1000, parse_iso_to_ms(raw.get("completedAt"), now))
@@ -505,6 +651,7 @@ def main() -> int:
                 break
             records.extend(parse_ics_file(ics_path))
     ics_count = len(records)
+    records = expand_recurrences(records, days_back, days_ahead, notes, now=poll_time)
 
     # 2. Optional macOS Apple Calendar JXA
     jxa_cal_count = 0

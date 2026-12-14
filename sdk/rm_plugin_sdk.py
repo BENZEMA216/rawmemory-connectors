@@ -21,6 +21,7 @@ Design guarantees:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -213,6 +214,7 @@ class PluginRuntime:
         configured_state = os.environ.get("RAW_MEMORY_PLUGIN_STATE_DIR")
         self.state_dir = Path(configured_state).expanduser() if configured_state else self.data_dir / "plugins" / plugin_id
         self.checkpoint_path = self.state_dir / "checkpoint.json"
+        self._undated: Dict[str, int] = {}
         self.is_fixture_mode = os.environ.get("RAW_MEMORY_CONFORMANCE_FIXTURE", "").strip().lower() in {
             "1",
             "true",
@@ -290,13 +292,21 @@ class PluginRuntime:
             return {}
         try:
             raw = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("undated"), dict):
+                self._undated = {k: v for k, v in raw["undated"].items() if type(v) is int and v > 0}
             return raw if isinstance(raw, dict) else {}
         except (OSError, ValueError):
             return {}
 
     def save_checkpoint(self, data: Dict[str, Any]) -> None:
         """Persist checkpoint atomically via tmp file + fsync + os.replace."""
+        if self._undated:
+            data = dict(data, undated=dict(sorted(self._undated.items(), key=lambda p: -p[1])[:10000]))
         atomic_write_json(self.checkpoint_path, data)
+
+    def first_seen_ms(self, source_id: str, now: int) -> int:
+        """Stable fallback for sources with no date. Persist only a digest after acknowledgement."""
+        return self._undated.setdefault(sha256_text(source_id), now)
 
     def make_event(
         self,
@@ -463,8 +473,10 @@ class PluginRuntime:
             except urllib.error.HTTPError as exc:
                 exc.close()
                 raise RuntimeError(f"Ingest HTTP {exc.code}") from None
-            except (OSError, ValueError):
-                raise RuntimeError("Workbench unreachable or invalid response") from None
+            except (OSError, http.client.HTTPException):
+                raise RuntimeError("Workbench unreachable or interrupted response") from None
+            except ValueError:
+                raise RuntimeError("Invalid Workbench response") from None
 
             fields = ("created", "updated", "existing", "deleted_skipped")
             if not isinstance(res, dict) or any(
@@ -506,6 +518,19 @@ def now_ms() -> int:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def decode_text(raw: bytes, charset: Optional[str] = None) -> str:
+    """Try a declared text encoding, then UTF-8 and legacy Chinese exports without dropping bytes."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    for encoding in (charset, "utf-8-sig", "gb18030"):
+        if encoding:
+            try:
+                return raw.decode(encoding).lstrip("\ufeff")
+            except (LookupError, UnicodeError):
+                continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def parse_csv_list(value: Any) -> List[str]:
@@ -576,13 +601,14 @@ def run_cmd_safe(
     try:
         proc = subprocess.run(
             list(cmd),
-            input=stdin_text,
+            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
             capture_output=True,
-            text=True,
             timeout=timeout_s,
             check=False,
         )
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
+        return proc.returncode, proc.stdout.decode("utf-8-sig"), proc.stderr.decode("utf-8", errors="replace")
+    except UnicodeError:
+        return 65, "", "invalid command encoding"
     except subprocess.TimeoutExpired:
         return 124, "", f"command timed out after {timeout_s}s"
     except FileNotFoundError:
