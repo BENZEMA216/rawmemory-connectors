@@ -1,6 +1,10 @@
 <p align="center">
   <a href="https://github.com/BENZEMA216/rawmemory-connectors">
-    <img src="assets/rawmemory-connectors-banner.png" alt="Raw Memory Community Connectors — Independent .rmplugin Ecosystem" width="100%" />
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/rawmemory-connectors-banner-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/rawmemory-connectors-banner-light.png" />
+      <img src="assets/rawmemory-connectors-banner.png" alt="Raw Memory Community Connectors — Independent .rmplugin Ecosystem" width="100%" />
+    </picture>
   </a>
 </p>
 
