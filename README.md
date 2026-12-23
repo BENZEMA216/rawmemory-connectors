@@ -42,6 +42,10 @@
 
 Additional legacy v0.1.x connectors (`rawmemory-connector-lark`, `rawmemory-connector-things`, `rawmemory-connector-mail`) remain in `plugins/` for conformance compatibility.
 
+## Browser profiles
+
+The optional [X timeline profile](browser-plugins/public-timeline/README.md) supplies build-time selectors and an offline fixture for Read for Agent. It is maintained separately from the signed daemon release set.
+
 ## Installation
 
 1. Open **Raw Memory → Connectors → Install Plugin → Community Registry**.

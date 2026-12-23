@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local synthetic timeline</title>
+<style>
+  body { margin:0 }
+  article { box-sizing:border-box; height:160px; padding:8px; border-bottom:1px solid #ccc; }
+  .concealed { display:none }
+</style>
+<main></main>
+<script>
+  const root = document.querySelector('main');
+  function fill(el, id) {
+    el.dataset.id = String(id);
+    el.innerHTML =
+      '<div data-testid="User-Name"><a href="/sample">Sample author</a></div>' +
+      '<a href="/sample/status/' + id + '?token=PRIVATE"><time datetime="2026-01-01T12:00:00Z">Time</time></a>' +
+      '<div data-testid="tweetText">Card number ' + id + ' 公开测试文本 ' +
+        '<span class="concealed">PRIVATE</span><form><input value="PRIVATE"></form>' +
+        '<span contenteditable>PRIVATE</span><span hidden>PRIVATE</span>' +
+        '<a id="go' + id + '" href="https://reading.example.org/story?token=PRIVATE">Read story</a>' +
+      '</div>' +
+      '<button data-testid="like" class="like">React</button>' +
+      '<button data-testid="bookmark" class="save">Save</button>' +
+      '<button data-testid="retweet" class="share">Repost</button>';
+  }
+  function add(id) {
+    const el = document.createElement('article');
+    el.dataset.testid = 'tweet';
+    fill(el, id);
+    root.appendChild(el);
+    return el;
+  }
+  for (let id=1; id<=24; id++) add(id);
+  const inverse = {like:'unlike', unlike:'like', bookmark:'removeBookmark',
+    removeBookmark:'bookmark', retweet:'unretweet', unretweet:'retweet'};
+  root.addEventListener('click', e => {
+    const button = e.target.closest('button');
+    if (!button || button.dataset.fail) return;
+    const before = button.dataset.testid;
+    button.dataset.testid = inverse[before];
+    if (button.dataset.revert) setTimeout(() => { button.dataset.testid = before; }, 80);
+  });
+  // A bounded virtual list. Each step moves one existing DOM card to the
+  // bottom, changes its identity and also changes unrelated page text.
+  let nextId = 25;
+  function step() {
+    const card = root.firstElementChild;
+    fill(card, nextId++);
+    root.appendChild(card);
+    for (const other of Array.from(root.children).slice(0, 5)) {
+      other.querySelector('time').textContent = String(nextId);
+    }
+  }
+  window.steps = (count, interval) => new Promise(resolve => {
+    const tick = () => {
+      step();
+      if (--count <= 0) resolve();
+      else setTimeout(tick, interval);
+    };
+    setTimeout(tick, interval);
+  });
+</script>

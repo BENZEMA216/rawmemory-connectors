@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "name": "Public timeline for X",
+  "hosts": ["x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"],
+  "routes": ["/", "/home", "/explore", "/search", "/i/bookmarks", "/i/lists/:id", "/:user/status/:id", "/:user/status/:id/photo/:id", "/:user/with_replies", "/:user/media", "/:user/likes", "/:user"],
+  "exclude": ["messages","chat","compose","notifications","settings","account","login","logout","i","intent","privacy","tos","jobs","premium","grok","communities","connect_people","signup"],
+  "root": "main",
+  "card": "article[data-testid=tweet]",
+  "text": "[data-testid=tweetText]",
+  "author": "[data-testid=User-Name]",
+  "permalink": "/:user/status/:id",
+  "controls": {
+    "like": ["[data-testid=like]", "[data-testid=unlike]"],
+    "save": ["[data-testid=bookmark]", "[data-testid=removeBookmark]"],
+    "repost": ["[data-testid=retweet]", "[data-testid=unretweet]"]
+  }
+}
