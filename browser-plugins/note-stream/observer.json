@@ -7,6 +7,7 @@
   "root": "body",
   "card": "section.note-item,.note-container",
   "detailCard": ".note-container",
+  "detailIdAttribute": "note-id",
   "link": "a.cover,a.title",
   "text": ".title,.desc",
   "author": ".author,.username",

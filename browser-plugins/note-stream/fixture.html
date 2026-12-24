@@ -47,7 +47,17 @@
       '<div class="author"><a href="/sample">' + author + '</a></div>' +
       '<span class="like-wrapper" data-action="primary"><svg><use href="' + off + '"></use></svg></span>' +
       '<span class="collect-wrapper" data-action="save"><svg><use xlink:href="' + sprite + '#collect"></use></svg></span>';
-    document.querySelector('main').appendChild(card);
+    const parent = document.createElement('div');
+    if (overlay) {
+      parent.setAttribute('note-id', path.split('/').at(-1));
+      const outgoing = document.createElement('div');
+      outgoing.hidden = true;
+      outgoing.className = 'note-container';
+      outgoing.innerHTML = '<div class="desc">PRIVATE</div>';
+      parent.append(outgoing);
+    }
+    parent.append(card);
+    document.querySelector('main').append(parent);
     card.querySelector('.like-wrapper').onclick = function () {
       const icon = this.querySelector('use');
       icon.setAttribute('href', icon.getAttribute('href') === off ? '#liked' : off);
