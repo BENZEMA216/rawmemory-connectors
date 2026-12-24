@@ -44,7 +44,7 @@ Additional legacy v0.1.x connectors (`rawmemory-connector-lark`, `rawmemory-conn
 
 ## Browser profiles
 
-The optional [X timeline profile](browser-plugins/public-timeline/README.md) supplies build-time selectors and an offline fixture for Read for Agent. It is maintained separately from the signed daemon release set.
+The optional [browser feed profiles](browser-plugins/README.md) supply build-time selectors and offline fixtures for Read for Agent. They are maintained separately from the signed daemon release set.
 
 ## Installation
 

@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "Note cards for Xiaohongshu",
+  "hosts": ["xiaohongshu.com", "www.xiaohongshu.com"],
+  "routes": ["/", "/explore", "/explore/:hex24", "/search_result", "/user/profile/:hex24"],
+  "exclude": ["messages", "chat", "settings", "account", "login", "publish", "notification"],
+  "root": "body",
+  "card": "section.note-item,.note-container",
+  "detailCard": ".note-container",
+  "link": "a.cover,a.title",
+  "text": ".title,.desc",
+  "author": ".author,.username",
+  "permalink": "/explore/:hex24",
+  "controls": {},
+  "icons": {
+    "like": [".like-wrapper", "like", "liked"],
+    "save": [".collect-wrapper", "collect", "collected"]
+  },
+  "semantic": ["like", "save"]
+}

@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Offline forum cards</title>
+<style>
+  body { margin: 0 }
+  shreddit-post { display: block; height: 190px; padding: 8px }
+</style>
+<script type="application/json" id="fixture">
+{
+  "start": "/r/sample",
+  "blocked": "/message",
+  "action": "upvote",
+  "cards": [
+    ["/r/sample/comments/abc001/blue_sky", "Blue sky over the bay", "Sample A"],
+    ["/r/sample/comments/abc002/night_walk", "Night walk across the pier", "Sample B"],
+    ["/r/sample/comments/abc003/sea_life", "Sea life in the shallows", "Sample C"]
+  ]
+}
+</script>
+<main></main>
+<script>
+  const { cards } = JSON.parse(document.getElementById('fixture').textContent);
+  cards.forEach(([path, text, author], i) => {
+    const card = document.createElement('shreddit-post');
+    card.id = 'card-' + i;
+    card.innerHTML = '<a slot="title" href="' + path + '/?source=PRIVATE#extra">' + text +
+      '<span hidden>PRIVATE</span></a><div slot="authorName">' + author + '</div>';
+    const controls = card.attachShadow({ mode: 'open' });
+    controls.innerHTML = '<slot name="title"></slot><slot name="authorName"></slot>' +
+      '<button data-action="primary" aria-label="Upvote" aria-pressed="false">Vote</button>' +
+      '<button data-action="save" aria-label="Save" aria-pressed="false">Save</button>';
+    for (const button of controls.querySelectorAll('button')) {
+      button.onclick = () => button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+    }
+    document.querySelector('main').appendChild(card);
+  });
+</script>

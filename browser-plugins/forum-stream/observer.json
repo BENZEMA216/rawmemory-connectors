@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "Post cards for Reddit",
+  "hosts": ["reddit.com", "www.reddit.com"],
+  "routes": ["/", "/r/:user", "/r/:user/comments/:key/:slug", "/r/:user/hot", "/r/:user/new", "/r/:user/top", "/search"],
+  "exclude": ["message", "chat", "settings", "login", "notifications", "user", "submit", "account"],
+  "root": "body",
+  "card": "shreddit-post",
+  "link": "a[slot=title],a[slot=full-post-link]",
+  "text": "[slot=title],[slot=text-body]",
+  "author": "[slot=authorName],[slot=author]",
+  "permalink": "/r/:user/comments/:key/:slug",
+  "controls": {},
+  "semantic": ["upvote", "save"]
+}
