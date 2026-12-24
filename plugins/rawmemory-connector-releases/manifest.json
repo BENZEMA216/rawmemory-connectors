@@ -1,0 +1,130 @@
+{
+  "schema_version": 2,
+  "id": "rawmemory-connector-releases",
+  "name": "部署与发布状态连接器",
+  "version": "0.2.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-releases",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "聚合 GitHub Deployments、Vercel 部署、App Store Connect / TestFlight 审核状态与本地发布清单到 dev.releases，清晰区分开发中、待审核、已部署与线上可用状态，零硬编码密钥。",
+  "disclaimer": "本插件为社区维护的只读连接器，仅通过本机已登录的官方 CLI（gh / vercel / asc）或用户本地发布清单 JSON 读取部署与审核状态，不保存任何 API Token 或签名私钥。",
+  "source_namespace": "dev.releases",
+  "icon": "code",
+  "default_privacy": "local_only",
+  "max_body_chars": 120000,
+  "rate_cap_per_sync": 500,
+  "consumption_mode": "hybrid",
+  "default_ttl_hours": 336,
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "github_deployments",
+    "vercel_deployments",
+    "appstore_connect_status",
+    "release_manifests",
+    "work_lifecycle",
+    "content_hash_updates",
+    "ttl_live_state"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "sync_github_deployments",
+      "type": "boolean",
+      "label": "同步 GitHub Deployments",
+      "description": "通过已登录的 gh CLI 读取活跃或指定仓库的部署环境状态（preview / staging / production）。",
+      "default": true,
+      "group": "数据源"
+    },
+    {
+      "key": "sync_vercel",
+      "type": "boolean",
+      "label": "同步 Vercel 部署",
+      "description": "当本机已安装并登录 `vercel` CLI 时，读取近期部署构建与上线状态。",
+      "default": true,
+      "group": "数据源"
+    },
+    {
+      "key": "sync_appstore_connect",
+      "type": "boolean",
+      "label": "同步 App Store Connect / TestFlight",
+      "description": "当本机已安装并完成 `asc auth login` 时，读取 App 提审、审核中与上架状态。",
+      "default": true,
+      "group": "数据源"
+    },
+    {
+      "key": "sync_release_manifests",
+      "type": "boolean",
+      "label": "同步本地发布清单 JSON",
+      "description": "扫描指定目录或 `<data_dir>/inbox/releases` 中的 RELEASE_MANIFEST / 部署回执 JSON。",
+      "default": true,
+      "group": "数据源"
+    },
+    {
+      "key": "repos",
+      "type": "string_list",
+      "label": "GitHub 部署监控仓库（可选）",
+      "description": "每行一个 owner/repo；留空时自动取近期推送仓库。",
+      "default": [],
+      "group": "同步范围"
+    },
+    {
+      "key": "vercel_projects",
+      "type": "string_list",
+      "label": "Vercel 项目列表（可选）",
+      "description": "显式指定要查询的 Vercel 项目名；未配置且本机未安装/未登录 vercel CLI 时自动跳过而不告警。",
+      "default": [],
+      "group": "同步范围"
+    },
+    {
+      "key": "asc_apps",
+      "type": "string_list",
+      "label": "App Store Connect 应用列表（可选）",
+      "description": "显式指定 App ID 或 Bundle ID；未配置且本机未登录 asc CLI 时自动跳过而不告警。",
+      "default": [],
+      "group": "同步范围"
+    },
+    {
+      "key": "manifest_dirs",
+      "type": "string_list",
+      "label": "本地发布清单目录（可选）",
+      "description": "每行一个包含发布清单 JSON 的本地目录。",
+      "default": [],
+      "group": "同步范围"
+    },
+    {
+      "key": "project_map",
+      "type": "string_list",
+      "label": "跨平台项目映射（可选）",
+      "description": "每行一条 KEY=project_slug（如 example-web=core-app 或 com.example.app=my-app）。",
+      "default": [],
+      "group": "项目映射"
+    },
+    {
+      "key": "max_repos",
+      "type": "string",
+      "label": "最大仓库数",
+      "description": "GitHub Deployments 自动发现的仓库上限（默认 8，最大 20）。",
+      "default": "8",
+      "group": "性能控制"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步部署与发布状态",
+      "description": "同步 GitHub Deployments、Vercel、App Store Connect 与本地发布清单状态。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "schema_version": 2,
+  "id": "rawmemory-connector-linear",
+  "name": "Linear 工单与项目连接器",
+  "version": "0.2.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-linear",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "复用本机已授权的 Linear CLI（或 Orca Linear / 本地 JSON 导出），只读增量同步 Issues、Projects 与 Milestones 状态流转到 dev.linear，保留工单编号（如 ENG-101）作为稳定 source_id 与跨源锚点，零硬编码 Token。",
+  "disclaimer": "本插件为社区维护的只读连接器，仅通过用户自行授权的本地 Linear CLI、Orca CLI、显式环境变量或用户手动导出的 JSON 快照读取项目与工单状态，不保存任何 API Key 或凭据，与 Linear Orbit, Inc. 无官方关联。",
+  "source_namespace": "dev.linear",
+  "icon": "tasks",
+  "default_privacy": "local_only",
+  "max_body_chars": 120000,
+  "rate_cap_per_sync": 500,
+  "consumption_mode": "hybrid",
+  "default_ttl_hours": 336,
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "linear_issues",
+    "linear_projects",
+    "linear_milestones",
+    "work_lifecycle",
+    "content_hash_updates",
+    "ttl_live_state"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "auth_mode",
+      "type": "select",
+      "label": "数据源模式",
+      "description": "自动优先使用本机已登录的 `linear` CLI（OAuth/Keyring），不可用时回退 `orca linear` 或本地 JSON 导出。",
+      "default": "auto",
+      "group": "数据源",
+      "options": [
+        { "value": "auto", "label": "自动检测（linear CLI -> orca linear -> 本地导出）" },
+        { "value": "linear_cli", "label": "仅本机 linear CLI" },
+        { "value": "orca_cli", "label": "仅本机 orca linear CLI" },
+        { "value": "api_env", "label": "官方 GraphQL API（仅从环境变量名读取）" },
+        { "value": "export_only", "label": "仅本地 JSON 导出目录" }
+      ]
+    },
+    {
+      "key": "team_keys",
+      "type": "string_list",
+      "label": "团队标识白名单（可选）",
+      "description": "如 ENG、OPS；留空同步全部可见团队。",
+      "default": [],
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_issues",
+      "type": "boolean",
+      "label": "同步工单（Issues）",
+      "description": "同步近期更新与活跃中的工单状态、负责人、优先级与分支关联。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_projects",
+      "type": "boolean",
+      "label": "同步项目与里程碑（Projects & Milestones）",
+      "description": "同步项目整体进度、目标日期与里程碑状态。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "project_map",
+      "type": "string_list",
+      "label": "跨平台项目映射（可选）",
+      "description": "每行一条 KEY=project_slug（如 ENG=core-app），将 Linear 团队或项目名映射到统一项目标识。",
+      "default": [],
+      "group": "项目映射"
+    },
+    {
+      "key": "export_dirs",
+      "type": "string_list",
+      "label": "本地 JSON 导出目录（可选）",
+      "description": "用于离线或自定义导出的 JSON 快照目录，默认额外扫描 `<data_dir>/inbox/linear`。",
+      "default": [],
+      "group": "数据源"
+    },
+    {
+      "key": "api_key_env",
+      "type": "string",
+      "label": "API Key 环境变量名（仅 api_env 模式）",
+      "description": "仅填写环境变量名（默认 LINEAR_API_KEY），严禁直接填入密钥文本。",
+      "default": "LINEAR_API_KEY",
+      "group": "数据源"
+    },
+    {
+      "key": "limit_issues",
+      "type": "string",
+      "label": "单次最大工单拉取数",
+      "description": "近期更新与活跃工单每类拉取上限（默认 100，最大 250）。",
+      "default": "100",
+      "group": "性能控制"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步 Linear 工单与项目",
+      "description": "通过本机已授权 CLI 或导出目录增量同步 Linear Issues、Projects 与 Milestones。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

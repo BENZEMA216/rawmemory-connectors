@@ -40,7 +40,24 @@
 | `rawmemory-connector-github` | `dev.github` | `hybrid` | `336h` | `shareable` | Official local `gh` CLI (authored/reviewed PRs, issues, starred repos) with open/closed `valid_until` TTL |
 | `rawmemory-connector-apple-calendar` | `calendar.local` | `live_state` | `336h` | `shareable` | Local `.ics` folders + macOS Calendar/Reminders JXA (`osascript`) with `valid_until = t_end + 2h` live context expiration |
 
-Additional legacy v0.1.x connectors (`rawmemory-connector-lark`, `rawmemory-connector-things`, `rawmemory-connector-mail`) remain in `plugins/` for conformance compatibility.
+## Additional connectors under test
+
+The following directories under `plugins/rawmemory-connector-*` are included in conformance testing. The reviewed release set is maintained separately in [release-set.json](release-set.json).
+
+| Directory suffix | Source | Mode | Default privacy | What to check |
+| --- | --- | --- | --- | --- |
+| [filesystem](plugins/rawmemory-connector-filesystem) | `files.local` | narrative | local_only | Explicit folders, file versions, exports and drafts |
+| [git-local](plugins/rawmemory-connector-git-local) | `dev.git` | hybrid | local_only | Selected worktrees, local commits and upstream evidence |
+| [linear](plugins/rawmemory-connector-linear) | `dev.linear` | hybrid | local_only | Issue identity, blockers, reopen and completion |
+| [releases](plugins/rawmemory-connector-releases) | `dev.releases` | hybrid | local_only | Preview, store review and production evidence |
+| [lark-calendar](plugins/rawmemory-connector-lark-calendar) | `calendar.lark` | live_state | local_only | Times, attendance, paginated snapshots and cancellations |
+| [lark-docs](plugins/rawmemory-connector-lark-docs) | `docs.lark` | narrative | local_only | Reading, editing and revisions |
+| [lark-im](plugins/rawmemory-connector-lark-im) | `im.lark` | hybrid | local_only | Explicit conversation scope and message-level replies |
+| [lark-meetings](plugins/rawmemory-connector-lark-meetings) | `meetings.lark` | narrative | local_only | Transcripts, minutes, missing permissions and revocation |
+| [mail](plugins/rawmemory-connector-mail) | `email.local` | hybrid | local_only | Selected mailboxes, thread identity and attachments |
+| [things](plugins/rawmemory-connector-things) | `tasks.things` | hybrid | shareable | Due dates, completion and cancellation |
+
+The legacy `rawmemory-connector-lark` (v0.1.1) also claims `im.lark`. Only enable one reader for any given conversation. The legacy and split readers have independent identities and checkpoints. Scope each reader before enabling it. Review any change from `local_only` in Workbench before using records in an agent.
 
 ## Browser profiles
 
@@ -70,7 +87,7 @@ See [PLUGIN_RULES.md](PLUGIN_RULES.md) for the complete contributor guide.
 
 ## Preparing the 0.2.0 candidate
 
-Run `make verify`, `make verify-core` and `make pack`. All six source directories run through conformance. Only the three reviewed entries in `release-set.json` are eligible for packaging. The version must match the embedded manifest. Each candidate contains two runtime scripts, its README, its manifest and the listed synthetic fixtures. Compare the archive hashes with a second build using the same toolchain, then use the exact verified bytes for any release.
+Run `make verify`, `make verify-core` and `make pack`. All fourteen source directories run through conformance. Only the three reviewed entries in `release-set.json` are eligible for packaging. The version must match the embedded manifest. Each candidate contains two runtime scripts, its README, its manifest and the listed synthetic fixtures. Compare the archive hashes with a second build using the same toolchain, then use the exact verified bytes for any release.
 
 A successful sync requires a 2xx response and a complete, nonnegative accounting of each item. The SDK rejects non-loopback destinations, redirects, malformed pause files and partial receipts. Logs omit HTTP error bodies. The checkpoint uses the state directory supplied by the host when available.
 

@@ -1,0 +1,92 @@
+{
+  "wiki_spaces": [
+    {
+      "space_id": "7300100000000000001",
+      "name": "Engineering-RFCs"
+    }
+  ],
+  "edited_docs": [
+    {
+      "docs_token": "doxcnSynthRfc001",
+      "docs_type": "docx",
+      "title": "Architecture RFC: Unified Signal Grading",
+      "url": "https://example.feishu.cn/docx/doxcnSynthRfc001?from=search",
+      "edit_time": "2026-12-20T09:30:00Z",
+      "snippet": "Canonical design for passive vs annotated vs authored vs published signals."
+    },
+    {
+      "docs_token": "doxcnSynthDraft02",
+      "docs_type": "docx",
+      "title": "Q1 Planning Draft Notes",
+      "url": "https://example.feishu.cn/docx/doxcnSynthDraft02",
+      "edit_time": "2026-12-21T14:00:00Z",
+      "snippet": "Early draft outline of Q1 milestones and open questions."
+    }
+  ],
+  "commented_docs": [
+    {
+      "docs_token": "doxcnSynthReview03",
+      "docs_type": "docx",
+      "title": "Storage Migration Design Review",
+      "url": "https://example.feishu.cn/docx/doxcnSynthReview03",
+      "edit_time": "2026-12-19T11:15:00Z",
+      "comment_time": "2026-12-22T08:45:00Z",
+      "snippet": "Reviewed rollback steps and commented on WAL checkpoint safety."
+    }
+  ],
+  "opened_docs": [
+    {
+      "docs_token": "doxcnSynthRef04",
+      "docs_type": "docx",
+      "title": "Onboarding Environment Checklist",
+      "url": "https://example.feishu.cn/docx/doxcnSynthRef04",
+      "open_time": "2026-12-22T16:00:00Z",
+      "snippet": "General reference checklist opened for quick verification."
+    },
+    {
+      "docs_token": "bascnSynthTable05",
+      "docs_type": "bitable",
+      "title": "Release Tracker Table",
+      "url": "https://example.feishu.cn/base/bascnSynthTable05",
+      "open_time": "2026-12-22T17:10:00Z",
+      "snippet": "Milestone release readiness tracking matrix."
+    }
+  ],
+  "wiki_nodes": [
+    {
+      "space_id": "7300100000000000001",
+      "node_token": "wikcnSynthNode01",
+      "obj_token": "doxcnSynthRfc001",
+      "obj_type": "docx",
+      "title": "Architecture RFC: Unified Signal Grading",
+      "obj_edit_time": "2026-12-20T09:30:00Z"
+    },
+    {
+      "space_id": "7300100000000000001",
+      "node_token": "wikcnSynthNode06",
+      "obj_token": "doxcnSynthGuide06",
+      "obj_type": "docx",
+      "title": "Engineering Playbook Handbook",
+      "obj_edit_time": "2026-12-18T10:00:00Z",
+      "url": "https://example.feishu.cn/wiki/wikcnSynthNode06"
+    }
+  ],
+  "doc_bodies": {
+    "doxcnSynthRfc001": {
+      "revision_id": 12,
+      "markdown": "# Architecture RFC: Unified Signal Grading\n\nAll connectors emit deterministic `signal_strength` and `artifact_stage` metadata so recall separates passive reads from authored specs and published wiki handbooks.\n\nRelated spec: https://example.feishu.cn/docx/doxcnSynthReview03 #architecture #context"
+    },
+    "doxcnSynthDraft02": {
+      "revision_id": 3,
+      "markdown": "# Q1 Planning Draft Notes\n\nInitial outline for Q1 deliverables:\n- Ship filesystem and cloud docs connectors.\n- Measure signal precision across active projects."
+    },
+    "doxcnSynthReview03": {
+      "revision_id": 8,
+      "markdown": "# Storage Migration Design Review\n\nVerify atomic WAL backup and fail-closed corruption handling before switching readers."
+    },
+    "doxcnSynthGuide06": {
+      "revision_id": 5,
+      "markdown": "# Engineering Playbook Handbook\n\nStandard operating guidelines for local-first connector development and verification."
+    }
+  }
+}

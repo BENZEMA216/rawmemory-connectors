@@ -21,8 +21,11 @@
   "capabilities": [
     "auto_discover_vaults",
     "frontmatter_tags_wikilinks",
+    "wikilink_reference_graph",
+    "active_annotations_and_signal_grading",
     "incremental_hash_sync",
     "content_hash_updates",
+    "icloud_dataless_visibility",
     "noise_filter"
   ],
   "platforms": [

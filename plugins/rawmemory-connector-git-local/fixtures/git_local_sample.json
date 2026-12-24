@@ -1,0 +1,66 @@
+{
+  "repos": [
+    {
+      "repo_name": "example-repo",
+      "remote_repo": "example-org/example-repo",
+      "default_branch": "main",
+      "worktrees": [
+        {
+          "worktree_name": "example-repo",
+          "is_main_worktree": true,
+          "branch": "main",
+          "head_sha": "00112233445566778899aabbccddeeff00112233",
+          "head_subject": "feat(plugins): add sandboxed conformance harness (SYN-101)",
+          "head_date": "2026-06-15T09:16:00Z",
+          "staged": 0,
+          "modified": 0,
+          "untracked": 0,
+          "ahead": 0,
+          "behind": 0,
+          "upstream_ref": "origin/main"
+        },
+        {
+          "worktree_name": "wt-syn-102",
+          "is_main_worktree": false,
+          "branch": "feat/syn-102-release-status",
+          "head_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+          "head_subject": "wip: add release verification checks for SYN-102",
+          "head_date": "2026-06-15T10:35:00Z",
+          "staged": 1,
+          "modified": 2,
+          "untracked": 0,
+          "ahead": 2,
+          "behind": 0,
+          "upstream_ref": "origin/main",
+          "workspace_status": "in_progress",
+          "is_archived": false,
+          "linked_linear_issue": "SYN-102",
+          "linked_pr_number": 47,
+          "linked_pr_url": "https://github.com/example-org/example-repo/pull/47"
+        }
+      ],
+      "commits": [
+        {
+          "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+          "author_name": "Example Dev",
+          "author_date": "2026-06-15T10:35:00Z",
+          "committer_date": "2026-06-15T10:35:00Z",
+          "refs": "HEAD -> feat/syn-102-release-status",
+          "subject": "wip: add release verification checks for SYN-102",
+          "files_changed": 4,
+          "insertions": 142,
+          "deletions": 18,
+          "pushed_to_origin": false
+        }
+      ],
+      "tags": [
+        {
+          "tag": "v0.3.0-beta.1",
+          "sha": "001122334455",
+          "date": "2026-06-15T11:00:00Z",
+          "subject": "Beta 1 preview build"
+        }
+      ]
+    }
+  ]
+}

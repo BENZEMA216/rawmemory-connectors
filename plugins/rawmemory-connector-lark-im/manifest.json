@@ -1,0 +1,143 @@
+{
+  "schema_version": 2,
+  "id": "rawmemory-connector-lark-im",
+  "name": "飞书 / Lark 即时通讯连接器 (IM)",
+  "version": "0.2.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-lark-im",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "独立 v2 Context Contract 飞书 IM 连接器：复用本机已授权的官方 lark-cli im，只读增量拉取私聊（P2P）与群聊消息、引用/回复线程、发送者身份、撤回与编辑状态以及附件元数据，默认严格 local_only 并支持会话级白名单治理。",
+  "disclaimer": "本插件为社区维护的独立只读连接器，仅通过用户自行登录的官方 lark-cli 拉取本人可见 IM 消息，默认强制 local_only 不出本机、零硬编码凭据、不下载或存储附件二进制内容，与飞书 / ByteDance 无官方关联。",
+  "source_namespace": "im.lark",
+  "icon": "chat",
+  "default_privacy": "local_only",
+  "consumption_mode": "hybrid",
+  "default_ttl_hours": 336,
+  "max_body_chars": 32768,
+  "rate_cap_per_sync": 500,
+  "ui_views": [
+    "im_threads",
+    "raw_stream"
+  ],
+  "capabilities": [
+    "lark_im_p2p_and_group",
+    "lark_im_thread_replies",
+    "lark_im_quote_and_recall",
+    "lark_im_attachment_metadata",
+    "session_allowlist_gating"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "chat_types",
+      "type": "select",
+      "label": "同步会话类型",
+      "description": "通过 `lark-cli im +chat-list --as user --types` 选择同步范围（p2p 需用户身份授权）。",
+      "default": "p2p,group",
+      "group": "会话范围",
+      "options": [
+        {
+          "value": "p2p,group",
+          "label": "私聊 + 群聊 (推荐)"
+        },
+        {
+          "value": "p2p",
+          "label": "仅私聊 (P2P)"
+        },
+        {
+          "value": "group",
+          "label": "仅群聊"
+        }
+      ]
+    },
+    {
+      "key": "exclude_muted",
+      "type": "boolean",
+      "label": "跳过已免打扰会话",
+      "description": "开启后传入 `--exclude-muted`，减少高噪音静音群聊。",
+      "default": true,
+      "group": "会话范围"
+    },
+    {
+      "key": "allow_chat_ids",
+      "type": "string_list",
+      "label": "仅同步指定会话 ID（可选）",
+      "description": "留空则按最近活跃度拉取全部可见会话；填写 oc_xxx 列表则只同步列表内会话。",
+      "default": [],
+      "group": "会话范围"
+    },
+    {
+      "key": "exclude_chat_ids",
+      "type": "string_list",
+      "label": "排除会话 ID 黑名单",
+      "description": "填写不希望拉取的 oc_xxx 会话 ID（逗号分隔）。",
+      "default": [],
+      "group": "会话范围"
+    },
+    {
+      "key": "include_thread_replies",
+      "type": "boolean",
+      "label": "展开话题回复线程",
+      "description": "保留消息附带的 thread_replies 并按需补充未展开的 thread_id 回复，用于关联承诺生命周期。",
+      "default": true,
+      "group": "线程与元数据"
+    },
+    {
+      "key": "include_reactions",
+      "type": "boolean",
+      "label": "拉取表情回复摘要（可选）",
+      "description": "关闭时传入 `--no-reactions` 以减少额外 API 请求与 scope 要求。",
+      "default": false,
+      "group": "线程与元数据"
+    },
+    {
+      "key": "days_back",
+      "type": "string",
+      "label": "首次回溯天数",
+      "description": "无增量游标时默认回溯最近多少天的消息（1-30 天）。",
+      "default": "7",
+      "group": "性能控制"
+    },
+    {
+      "key": "max_chats",
+      "type": "string",
+      "label": "单次最大扫描会话数",
+      "description": "按最近活跃时间排序扫描的会话上限（1-100）。",
+      "default": "30",
+      "group": "性能控制"
+    },
+    {
+      "key": "messages_per_chat",
+      "type": "string",
+      "label": "单会话拉取消息上限",
+      "description": "每个会话单次最多拉取的消息条数（1-200，按每页 50 条自动翻页并受 rate_cap 保护）。",
+      "default": "100",
+      "group": "性能控制"
+    },
+    {
+      "key": "max_pages_per_chat",
+      "type": "string",
+      "label": "单会话最大翻页次数",
+      "description": "使用 page_token 翻页的安全上限（1-10 页）。",
+      "default": "4",
+      "group": "性能控制"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步飞书 IM",
+      "description": "通过官方 lark-cli im 只读增量拉取私聊/群聊、线程回复与撤回状态，默认严格 local_only 写入 Raw Memory。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

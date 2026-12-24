@@ -1,0 +1,101 @@
+{
+  "self_open_id": "ou_fixture_self",
+  "chats": [
+    {
+      "chat_id": "oc_fixture_release_group",
+      "name": "Synthetic Release Sync",
+      "chat_type": "group",
+      "messages": [
+        {
+          "message_id": "om_fixture_001",
+          "thread_id": "omt_fixture_commit_1",
+          "msg_type": "text",
+          "create_time": "1781600000000",
+          "sender": {
+            "id": "ou_fixture_partner",
+            "name": "Partner",
+            "sender_type": "user"
+          },
+          "content": "{\"text\":\"@_user_1 请帮我周四前（2026-06-18）确认发布清单并补齐单测\"}",
+          "mentions": [
+            {
+              "key": "@_user_1",
+              "name": "Maintainer"
+            }
+          ],
+          "thread_replies": [
+            {
+              "message_id": "om_fixture_002",
+              "thread_id": "omt_fixture_commit_1",
+              "parent_id": "om_fixture_001",
+              "root_id": "om_fixture_001",
+              "msg_type": "text",
+              "create_time": "1781600300000",
+              "sender": {
+                "id": "ou_fixture_self",
+                "name": "Maintainer",
+                "sender_type": "user"
+              },
+              "content": "{\"text\":\"好的，我来整理并在 2026-06-18 前发你\"}"
+            },
+            {
+              "message_id": "om_fixture_003",
+              "thread_id": "omt_fixture_commit_1",
+              "parent_id": "om_fixture_002",
+              "root_id": "om_fixture_001",
+              "msg_type": "text",
+              "create_time": "1781610000000",
+              "sender": {
+                "id": "ou_fixture_partner",
+                "name": "Partner",
+                "sender_type": "user"
+              },
+              "content": "{\"text\":\"需求变了，我们调整一下范围并推迟到 2026-06-22 再验收\"}"
+            }
+          ]
+        },
+        {
+          "message_id": "om_fixture_004",
+          "msg_type": "file",
+          "create_time": "1781610600000",
+          "sender": {
+            "id": "ou_fixture_partner",
+            "name": "Partner",
+            "sender_type": "user"
+          },
+          "content": "{\"file_key\":\"file_fixture_001\",\"file_name\":\"release_scope_v2.pdf\",\"file_size\":1048576}"
+        },
+        {
+          "message_id": "om_fixture_005",
+          "msg_type": "text",
+          "create_time": "1781611200000",
+          "deleted": true,
+          "sender": {
+            "id": "ou_fixture_self",
+            "name": "Maintainer",
+            "sender_type": "user"
+          },
+          "content": "{\"text\":\"This message was recalled\"}"
+        }
+      ]
+    },
+    {
+      "chat_id": "oc_fixture_dm_01",
+      "name": "Synthetic DM",
+      "chat_type": "p2p",
+      "messages": [
+        {
+          "message_id": "om_fixture_dm_01",
+          "msg_type": "text",
+          "create_time": "1781620000000",
+          "sender": {
+            "id": "ou_fixture_peer",
+            "name": "Reviewer",
+            "sender_type": "user"
+          },
+          "content": "{\"text\":\"Could you please share the benchmark report by Friday?\"}"
+        }
+      ]
+    }
+  ]
+}

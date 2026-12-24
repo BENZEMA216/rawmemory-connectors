@@ -150,9 +150,10 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(len(expand("FREQ=MONTHLY;UNTIL=20260531T120000Z")), 2)
         self.assertEqual(len(expand("FREQ=DAILY;INTERVAL=2;COUNT=17")), 2)
         self.assertEqual(len(expand("FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=5")), 1)
+        self.assertEqual(len(expand("FREQ=MONTHLY;BYSETPOS=1")), 2)
         self.assertFalse(notes)
         self.assertEqual(expand("FREQ=DAILY;INTERVAL=0"), [])
-        self.assertEqual(expand("FREQ=MONTHLY;BYSETPOS=1"), [])
+        self.assertEqual(expand("FREQ=YEARLY;BYWEEKNO=1"), [])
         self.assertIn("calendar_recurrence_unsupported", notes)
         master = {"DTSTART": "20260101T000000Z", "RRULE": "FREQ=DAILY"}
         cancel = {"UID": "rescheduled", "STATUS": "cancelled"}
@@ -189,8 +190,9 @@ class HardeningTests(unittest.TestCase):
 
         with mock.patch.object(gh.shutil, "which", return_value="stub"), \
                 mock.patch.object(gh, "run_cmd_safe", side_effect=cli):
-            report, events = self.run_sync(gh)
-            _, retry = self.run_sync(gh)
+            gh_opts = dict(sync_commits=False, sync_workflows=False, sync_releases=False)
+            report, events = self.run_sync(gh, **gh_opts)
+            _, retry = self.run_sync(gh, **gh_opts)
         self.assertEqual(report["status"], "degraded")
         self.assertEqual(report["notes"], ["issues_auth_required", "stars_rate_limited"])
         self.assertEqual(len(events), 1)
@@ -202,7 +204,14 @@ class HardeningTests(unittest.TestCase):
         for rc, out, reason in [(124, "", "timeout"), (0, "[null]", "invalid_response")]:
             with mock.patch.object(gh.shutil, "which", return_value="stub"), \
                     mock.patch.object(gh, "run_cmd_safe", return_value=(rc, out, "untrusted")) as cmd:
-                report, _ = self.run_sync(gh, sync_prs=False, sync_stars="false")
+                report, _ = self.run_sync(
+                    gh,
+                    sync_prs=False,
+                    sync_stars="false",
+                    sync_commits=False,
+                    sync_workflows=False,
+                    sync_releases=False,
+                )
             self.assertEqual(cmd.call_count, 1)
             self.assertEqual(report["notes"], ["issues_" + reason])
 

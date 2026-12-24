@@ -44,7 +44,14 @@ class FreshnessTests(unittest.TestCase):
         return json.loads(output.getvalue()), captures
 
     def test_empty_and_failed_queries_are_distinct(self):
-        config = {"sync_prs": True, "sync_issues": True, "sync_stars": True}
+        config = {
+            "sync_prs": True,
+            "sync_issues": True,
+            "sync_stars": True,
+            "sync_commits": False,
+            "sync_workflows": False,
+            "sync_releases": False,
+        }
         with mock.patch.object(self.gh.shutil, "which", return_value="fake_cli"), \
                 mock.patch.object(self.gh, "_gh_json", side_effect=[[], None, [], []]):
             report, _ = self.run_local(self.gh, config)

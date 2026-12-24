@@ -25,6 +25,7 @@ import http.client
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -193,6 +194,76 @@ def _paused(path: Path) -> bool:
     return bool(state.get("paused") and (state.get("until_ms") is None or state["until_ms"] > now_ms()))
 
 
+def _read_regular(path: Path) -> Optional[bytes]:
+    """Missing is distinct from unsafe or unreadable configuration."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise RuntimeError("Not a regular connector state file")
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                return fh.read()
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RuntimeError("Cannot read connector state") from None
+
+
+def backup_invalid(path: Path) -> Optional[str]:
+    """Preserve evidence once per version, without replacing the fail-closed original."""
+    try:
+        data = _read_regular(path)
+        if data is None:
+            return None
+        copy = path.with_name(f"{path.name}.corrupt-{path.stat().st_mtime_ns}")
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            copy.unlink()
+            raise
+        return copy.name
+    except (OSError, RuntimeError):
+        return None
+
+
+def read_state(path: Path) -> Dict[str, Any]:
+    data = _read_regular(path)
+    if data is None:
+        return {}
+    try:
+        raw = json.loads(data.decode("utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except (ValueError, RecursionError):
+        pass
+    backup_invalid(path)
+    raise RuntimeError("Invalid connector state")
+
+
+def fully_acknowledged(receipt: Any, count: int) -> bool:
+    """Only a complete, consistent Hub acknowledgement can move a checkpoint."""
+    if not isinstance(receipt, dict) or type(count) is not int or count < 0:
+        return False
+    if receipt.get("ok", True) is not True or receipt.get("error") or receipt.get("errors"):
+        return False
+    if receipt.get("status", "ok") not in ("ok", "success"):
+        return False
+    if any(receipt.get(key) for key in ("failed", "rejected", "dropped", "spooled")):
+        return False
+    for key in ("submitted", "accepted"):
+        if key in receipt and (type(receipt[key]) is not int or receipt[key] != count):
+            return False
+    amounts = [receipt.get(key, 0) for key in ("created", "updated", "existing", "deleted_skipped")]
+    return all(type(n) is int and n >= 0 for n in amounts) and sum(amounts) == count
+
+
 class PluginRuntime:
     """Execution context resolved from Raw Memory plugin environment variables."""
 
@@ -244,19 +315,14 @@ class PluginRuntime:
         env_val = os.environ.get("RAW_MEMORY_PLUGIN_PRIVACY", "").strip().lower()
         if env_val:
             return env_val if env_val in ALLOWED_PRIVACY_TIERS else "local_only"
-        if isinstance(cfg, dict):
-            cfg_val = str(cfg.get("default_privacy_override") or "").strip().lower()
-            if cfg_val in ALLOWED_PRIVACY_TIERS:
-                return cfg_val
-        if self.config_path.is_file():
+        if cfg is None:
             try:
-                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    cfg_val = str(raw.get("default_privacy_override") or "").strip().lower()
-                    if cfg_val in ALLOWED_PRIVACY_TIERS:
-                        return cfg_val
-            except (OSError, ValueError):
-                pass
+                cfg = read_state(self.config_path)
+            except RuntimeError:
+                return "local_only"
+        cfg_val = str(cfg.get("default_privacy_override") or "").strip().lower()
+        if cfg_val:
+            return cfg_val if cfg_val in ALLOWED_PRIVACY_TIERS else "local_only"
         return None
 
     @property
@@ -271,32 +337,21 @@ class PluginRuntime:
     def load_config(self, defaults: Dict[str, Any]) -> Dict[str, Any]:
         """Load user plugin config merged on top of safe defaults."""
         merged = dict(defaults)
-        if self.config_path.is_symlink():
-            raise RuntimeError("Refusing a linked connector configuration")
-        if self.config_path.is_file():
-            try:
-                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raise RuntimeError("Cannot read connector configuration") from None
-            if not isinstance(raw, dict):
-                raise RuntimeError("Invalid connector configuration")
-            for k, v in raw.items():
-                if v is not None:
-                    merged[k] = v
+        raw = read_state(self.config_path)
+        merged.update({k: v for k, v in raw.items() if v is not None})
         self.privacy_override = self._resolve_privacy_override(merged)
         return merged
 
     def load_checkpoint(self) -> Dict[str, Any]:
-        """Read incremental sync checkpoint safely (returns {} if absent or corrupt)."""
-        if not self.checkpoint_path.is_file():
-            return {}
-        try:
-            raw = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("undated"), dict):
-                self._undated = {k: v for k, v in raw["undated"].items() if type(v) is int and v > 0}
-            return raw if isinstance(raw, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        """Only an absent checkpoint starts a new sync."""
+        raw = read_state(self.checkpoint_path)
+        if "undated" in raw:
+            values = raw["undated"]
+            if not isinstance(values, dict) or any(type(v) is not int or v <= 0 for v in values.values()):
+                backup_invalid(self.checkpoint_path)
+                raise RuntimeError("Invalid undated connector state")
+            self._undated = dict(values)
+        return raw
 
     def save_checkpoint(self, data: Dict[str, Any]) -> None:
         """Persist checkpoint atomically via tmp file + fsync + os.replace."""
@@ -307,6 +362,35 @@ class PluginRuntime:
     def first_seen_ms(self, source_id: str, now: int) -> int:
         """Stable fallback for sources with no date. Persist only a digest after acknowledgement."""
         return self._undated.setdefault(sha256_text(source_id), now)
+
+    def bounded_page(
+        self, events: List[Dict[str, Any]], checkpoint: Dict[str, Any]
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        """Rotate a full-snapshot feed under the manifest cap. Never store titles.
+
+        The cursor and any state derived from this page must be committed only
+        after post_events succeeds. Unlike slicing at the head, this also works
+        for reordered snapshots and for removals between polls.
+        """
+        if len(events) <= self.rate_cap:
+            return events, ""
+
+        def order(ev: Dict[str, Any]) -> str:
+            ctx = ev.get("context") or {}
+            state = str(ctx.get("status") or ctx.get("state") or "").casefold()
+            priority = "0" if state in {"closed", "cancelled", "canceled", "declined", "completed"} else "1"
+            return priority + sha256_text(ev["provenance"]["source_id"])
+
+        after = checkpoint.get("page_after")
+        if not isinstance(after, str) or not re.fullmatch(r"[01][0-9a-f]{64}", after):
+            after = ""
+        ordered = sorted(((order(e), e) for e in events), key=lambda pair: pair[0])
+        pos = next((i for i, pair in enumerate(ordered) if pair[0] > after), 0)
+        chosen = (ordered[pos:] + ordered[:pos])[:self.rate_cap]
+        keep = {key[1:] for key, _ in chosen}
+        prior = checkpoint.get("undated") or {}
+        self._undated = {k: v for k, v in self._undated.items() if k in prior or k in keep}
+        return [ev for _, ev in chosen], chosen[-1][0]
 
     def make_event(
         self,
@@ -479,9 +563,7 @@ class PluginRuntime:
                 raise RuntimeError("Invalid Workbench response") from None
 
             fields = ("created", "updated", "existing", "deleted_skipped")
-            if not isinstance(res, dict) or any(
-                type(res.get(key, 0)) is not int or res.get(key, 0) < 0 for key in fields
-            ) or sum(res.get(key, 0) for key in fields) != len(batch):
+            if not fully_acknowledged(res, len(batch)):
                 raise RuntimeError("Incomplete Workbench acknowledgement; checkpoint not advanced")
             totals["batches"] += 1
             for key in fields:
@@ -541,6 +623,31 @@ def parse_csv_list(value: Any) -> List[str]:
     return []
 
 
+def publication_declared(meta: Dict[str, Any]) -> bool:
+    """Infer publication only from consistent, explicit source metadata, never a file name."""
+    def field(key: str) -> str:
+        return str(meta.get(key, "")).strip().casefold()
+
+    status = field("status")
+    stage = field("artifact_stage") or field("stage")
+    yes = {"true", "yes", "1"}
+    no = {"false", "no", "0"}
+    if (status in {"draft", "wip", "unpublished", "private", "scheduled", "withdrawn", "internal"}
+            or field("draft") in yes or field("published") in no or field("publish") in no
+            or (stage and stage != "published")):
+        return False
+    if field("published") in yes or status in {"published", "released", "shipped"} or stage == "published":
+        return True
+    try:
+        url = urllib.parse.urlsplit(field("published_url"))
+        if url.scheme in {"https", "http"} and url.hostname:
+            return True
+    except ValueError:
+        pass
+    stamp = parse_iso_to_ms(field("published_at").upper(), 0)
+    return 0 < stamp <= now_ms()
+
+
 def parse_iso_to_ms(value: Any, fallback_ms: Optional[int] = None) -> int:
     """Parse ISO-8601 / RFC3339 / epoch seconds or ms into Unix milliseconds."""
     if value is None or value == "":
@@ -576,12 +683,15 @@ def parse_iso_to_ms(value: Any, fallback_ms: Optional[int] = None) -> int:
 
 
 def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise RuntimeError("Refusing a linked connector state file")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())

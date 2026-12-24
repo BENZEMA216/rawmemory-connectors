@@ -28,6 +28,48 @@ class TestV2SdkContract(unittest.TestCase):
         cls.sdk = _load_module("rm_plugin_sdk_v2", "sdk/rm_plugin_sdk.py")
         cls.verifier = _load_module("verify_and_pack_v2", "scripts/verify_and_pack.py")
 
+    def test_receipt_requires_consistent_integer_totals(self) -> None:
+        ack = self.sdk.fully_acknowledged
+        self.assertTrue(ack({"created": 1, "existing": 1, "updated": 2, "deleted_skipped": 1}, 5))
+        for bad in ({"submitted": 1}, {"created": True}, {"created": 2, "updated": -1},
+                    {"created": 1, "submitted": 0}, {"updated": 1, "error": "fixture"},
+                    {"created": 1, "rejected": 1}, {"existing": 1, "ok": False},
+                    {"updated": 1, "status": "degraded"}, {"existing": 1, "status": ["ok"]},
+                    {"existing": 1, "errors": ["fixture"]}, {"created": 1, "spooled": 1}):
+            self.assertFalse(ack(bad, 1), bad)
+
+    def test_checkpoint_config_and_atomic_replacement_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"RAW_MEMORY_DATA_DIR": tmp}, clear=True
+        ):
+            rt = self.sdk.PluginRuntime("example", "dev.example", "local_only")
+            rt.save_checkpoint({"cursor": 1})
+            path = rt.checkpoint_path
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with mock.patch.object(self.sdk.os, "replace", side_effect=OSError("full")):
+                with self.assertRaises(OSError):
+                    rt.save_checkpoint({"cursor": 2})
+            self.assertEqual(rt.load_checkpoint(), {"cursor": 1})
+            self.assertFalse(list(path.parent.glob("*.tmp")))
+            for file, read in [(path, rt.load_checkpoint), (rt.config_path, lambda: rt.load_config({}))]:
+                file.write_bytes(b"{invalid")
+                for _ in range(2):
+                    with self.assertRaises(RuntimeError):
+                        read()
+                copies = list(file.parent.glob(file.name + ".corrupt-*"))
+                self.assertEqual(len(copies), 1)
+                self.assertEqual(copies[0].read_bytes(), file.read_bytes())
+                self.assertEqual(copies[0].stat().st_mode & 0o777, 0o600)
+                original = file.with_suffix(".original")
+                file.rename(original)
+                file.symlink_to(original)
+                with self.assertRaises(RuntimeError):
+                    read()
+                if file == path:
+                    with self.assertRaises(RuntimeError):
+                        rt.save_checkpoint({"cursor": 3})
+                self.assertEqual(original.read_bytes(), b"{invalid")
+
     def test_compute_content_hash_deterministic_and_sensitive(self) -> None:
         h1 = self.sdk.compute_content_hash("Title", "Body text", 1700000000000, 1700003600000, extra={"b": 2, "a": 1})
         h2 = self.sdk.compute_content_hash("Title", "Body text", 1700000000000, 1700003600000, extra={"a": 1, "b": 2})
@@ -330,7 +372,7 @@ class TestFlagshipConnectorsV2(unittest.TestCase):
             "pushed_at": "2026-06-10T08:00:00Z",
         }
         ev_star = self.github.build_star_events(rt, [star], now_override=fixed_now)[0]
-        self.assertEqual(ev_star["signal_hint"], "low")
+        self.assertEqual(ev_star["signal_hint"], "normal")
         self.assertEqual(ev_star["project_hint"], "example-org/tool")
 
     def test_apple_calendar_v2_manifest_valid_until_and_updates(self) -> None:

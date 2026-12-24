@@ -1,0 +1,84 @@
+{
+  "issues": [
+    {
+      "id": "lin-iss-101",
+      "identifier": "SYN-101",
+      "title": "Implement sandboxed conformance harness",
+      "description": "Tracks conformance verification in https://github.com/example-org/example-repo",
+      "priority": 2,
+      "priorityLabel": "High",
+      "url": "https://linear.app/example-team/issue/SYN-101",
+      "branchName": "feat/syn-101-conformance-harness",
+      "createdAt": "2026-06-10T08:00:00Z",
+      "updatedAt": "2026-06-15T09:30:00Z",
+      "completedAt": "2026-06-15T09:30:00Z",
+      "state": { "name": "Done", "type": "completed" },
+      "assignee": { "name": "Example Dev", "displayName": "example-dev" },
+      "team": { "key": "SYN", "name": "Synthetic Engineering" },
+      "project": { "id": "lin-proj-1", "name": "Context Engine", "slugId": "context-engine", "state": "started" },
+      "projectMilestone": { "id": "lin-ms-1", "name": "Beta Milestone", "targetDate": "2026-07-01" },
+      "labels": { "nodes": [{ "name": "plugins" }, { "name": "quality" }] }
+    },
+    {
+      "id": "lin-iss-102",
+      "identifier": "SYN-102",
+      "title": "Wire release status verification pipeline",
+      "description": "Distinguish merged code from deployed and released user-facing builds.",
+      "priority": 1,
+      "priorityLabel": "Urgent",
+      "url": "https://linear.app/example-team/issue/SYN-102",
+      "branchName": "feat/syn-102-release-status",
+      "createdAt": "2026-06-14T10:00:00Z",
+      "updatedAt": "2026-06-15T10:40:00Z",
+      "dueDate": "2026-06-20",
+      "state": { "name": "In Progress", "type": "started" },
+      "assignee": { "name": "Example Dev", "displayName": "example-dev" },
+      "team": { "key": "SYN", "name": "Synthetic Engineering" },
+      "project": { "id": "lin-proj-1", "name": "Context Engine", "slugId": "context-engine", "state": "started" },
+      "projectMilestone": { "id": "lin-ms-1", "name": "Beta Milestone", "targetDate": "2026-07-01" },
+      "labels": { "nodes": [{ "name": "release" }] }
+    },
+    {
+      "id": "lin-iss-103",
+      "identifier": "SYN-103",
+      "title": "Add mobile store submission checklist",
+      "description": "Ensure TestFlight and store review states flow into live context.",
+      "priority": 3,
+      "priorityLabel": "Medium",
+      "url": "https://linear.app/example-team/issue/SYN-103",
+      "createdAt": "2026-06-15T06:00:00Z",
+      "updatedAt": "2026-06-15T06:00:00Z",
+      "state": { "name": "Todo", "type": "unstarted" },
+      "team": { "key": "SYN", "name": "Synthetic Engineering" },
+      "project": { "id": "lin-proj-1", "name": "Context Engine", "slugId": "context-engine", "state": "started" },
+      "labels": { "nodes": [] }
+    }
+  ],
+  "projects": [
+    {
+      "id": "lin-proj-1",
+      "name": "Context Engine",
+      "slugId": "context-engine",
+      "description": "Core delivery tracking for https://github.com/example-org/example-repo",
+      "state": "started",
+      "progress": 0.65,
+      "startDate": "2026-06-01",
+      "targetDate": "2026-07-15",
+      "updatedAt": "2026-06-15T10:45:00Z",
+      "url": "https://linear.app/example-team/project/context-engine",
+      "lead": { "name": "Example Dev", "displayName": "example-dev" },
+      "teams": { "nodes": [{ "key": "SYN", "name": "Synthetic Engineering" }] },
+      "projectMilestones": {
+        "nodes": [
+          {
+            "id": "lin-ms-1",
+            "name": "Beta Milestone",
+            "description": "Complete connectors, conformance checks, and release verification.",
+            "targetDate": "2026-07-01",
+            "sortOrder": 1
+          }
+        ]
+      }
+    }
+  ]
+}

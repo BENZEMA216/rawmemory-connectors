@@ -1,0 +1,95 @@
+{
+  "schema_version": 2,
+  "id": "rawmemory-connector-lark-meetings",
+  "name": "飞书视频会议与妙记连接器",
+  "version": "0.2.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-lark-meetings",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "复用本机已授权的官方 lark-cli（vc / note / minutes / docs），只读增量同步已结束飞书视频会议元数据、参会人快照、智能纪要、待办、章节、关联文档与逐字稿；严格默认 local_only，零硬编码凭据。",
+  "disclaimer": "本插件为社区维护的独立只读会议连接器，仅通过用户自行登录的官方 lark-cli 读取本人可见的历史会议与妙记产物，不修改或删除任何会议内容，不存储任何 Token 或密码，与飞书 / ByteDance 无官方关联。",
+  "source_namespace": "meetings.lark",
+  "icon": "calendar",
+  "default_privacy": "local_only",
+  "max_body_chars": 120000,
+  "rate_cap_per_sync": 500,
+  "consumption_mode": "narrative",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "lark_vc_meetings",
+    "lark_vc_participants",
+    "lark_meeting_notes",
+    "lark_minutes_artifacts",
+    "content_hash_updates"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "days_back",
+      "type": "string",
+      "label": "回溯天数",
+      "description": "向前增量同步多少天内已结束的视频会议（默认 14 天，最大 90 天；超 30 天自动按月分段查询）。",
+      "default": "14",
+      "group": "时间窗口"
+    },
+    {
+      "key": "max_meetings",
+      "type": "string",
+      "label": "单次最大同步会议数",
+      "description": "单次同步最多处理的已结束会议条数（默认 30，上限 100）。",
+      "default": "30",
+      "group": "时间窗口"
+    },
+    {
+      "key": "include_participants",
+      "type": "boolean",
+      "label": "拉取参会人快照",
+      "description": "通过 `lark-cli vc meeting get --with-participants` 获取参会人名单与入/离会时间快照。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "include_notes",
+      "type": "boolean",
+      "label": "拉取智能纪要与关联文档",
+      "description": "通过 `note +detail` / `docs +fetch` / `note +transcript` 获取纪要正文、共享文档 Token 与逐字稿。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "include_minutes",
+      "type": "boolean",
+      "label": "拉取飞书妙记产物",
+      "description": "通过 `minutes +detail` 拉取妙记总结、待办、章节、关键词与文字记录。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "include_transcript",
+      "type": "boolean",
+      "label": "包含逐字稿原文",
+      "description": "将会议逐字稿 / 妙记文字记录一并归档（自动按单条上限安全截断）。",
+      "default": true,
+      "group": "同步范围"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步飞书会议与妙记",
+      "description": "通过官方 lark-cli 只读拉取已结束视频会议、参会人快照、纪要与妙记产物并幂等写入 Raw Memory（默认 local_only）。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

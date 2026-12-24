@@ -1,0 +1,60 @@
+{
+  "github_deployments": [
+    {
+      "id": 88001,
+      "repo": "example-org/example-repo",
+      "environment": "production",
+      "ref": "v0.3.0",
+      "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "state": "success",
+      "description": "Production deployment for SYN-101",
+      "environment_url": "https://app.example.invalid",
+      "updated_at": "2026-06-15T11:30:00Z"
+    }
+  ],
+  "vercel_deployments": [
+    {
+      "uid": "dpl_syn_preview_01",
+      "name": "example-web",
+      "url": "example-web-preview.example.invalid",
+      "target": "preview",
+      "readyState": "ERROR",
+      "createdAt": "2026-06-15T10:45:00Z",
+      "meta": {
+        "githubCommitOrg": "example-org",
+        "githubCommitRepo": "example-repo",
+        "githubCommitRef": "feat/syn-102-release-status",
+        "githubCommitSha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "githubCommitMessage": "feat(web): add release verification banner for SYN-102"
+      }
+    }
+  ],
+  "appstore_versions": [
+    {
+      "app_id": "6700000001",
+      "app_name": "Example Mobile",
+      "bundle_id": "com.example.mobile",
+      "channel": "app_store",
+      "platform": "IOS",
+      "version": "1.2.0",
+      "build": "42",
+      "state": "WAITING_FOR_REVIEW",
+      "release_notes": "Adds offline verification checklist (SYN-103).",
+      "repo": "example-org/example-repo",
+      "updated_at": "2026-06-15T12:00:00Z"
+    }
+  ],
+  "releases": [
+    {
+      "project": "example-repo",
+      "repo": "example-org/example-repo",
+      "version": "v0.3.0-beta.1",
+      "environment": "staging",
+      "commit_sha": "00112233445566778899aabbccddeeff00112233",
+      "status": "deployed",
+      "notes": "Staged beta build ready for verification.",
+      "published_at": "2026-06-15T11:10:00Z",
+      "artifacts": ["example-v0.3.0-beta.1.dmg"]
+    }
+  ]
+}

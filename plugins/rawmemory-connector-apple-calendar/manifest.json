@@ -7,8 +7,8 @@
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-apple-calendar",
   "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
-  "description": "支持跨平台标准 .ics 日历文件目录与 macOS 原生 Calendar / Reminders（通过安全超时 JXA 自动化接口），直接激活核心预设的 calendar.local 数据源。",
-  "disclaimer": "本插件为社区维护的只读日历连接器，仅解析用户指定的 .ics 文件或经 macOS Automation 授权后的本地日历日程，不修改或删除任何日历项。",
+  "description": "支持跨平台标准 .ics 日历文件目录（含复杂 RRULE 序数周/BYSETPOS 展开）与 macOS 原生 EventKit / Calendar / Reminders（零阻塞权限探测 + 批量属性读取 + 公共节假日降噪），直接激活核心预设的 calendar.local 数据源。",
+  "disclaimer": "本插件为社区维护的只读日历连接器，仅解析用户指定的 .ics 文件或经 macOS EventKit / Automation 授权后的本地日历与提醒事项，绝不弹出阻塞式权限弹窗，不修改或删除任何日历项。",
   "source_namespace": "calendar.local",
   "icon": "calendar",
   "default_privacy": "shareable",
@@ -21,8 +21,12 @@
   ],
   "capabilities": [
     "rfc5545_ics_parser",
+    "rfc5545_complex_recurrence",
+    "macos_calendar_eventkit",
     "macos_calendar_jxa",
+    "macos_reminders_eventkit",
     "macos_reminders_jxa",
+    "holiday_calendar_noise_filter",
     "content_hash_updates",
     "ttl_live_state"
   ],
@@ -35,8 +39,8 @@
     {
       "key": "use_apple_calendar_jxa",
       "type": "boolean",
-      "label": "启用 macOS 日历 App 读取",
-      "description": "通过 macOS 官方 osascript (JXA) 读取近期日历事件（带 12 秒防阻塞超时；首次使用需授权 Automation）。",
+      "label": "启用 macOS 日历读取",
+      "description": "优先使用零弹窗原生 EventKit（已授「完全访问」时毫秒级完成），未授权时自动回退至单次 properties() 批量优化的 osascript (JXA) 接口（带 25 秒防阻塞超时）。",
       "default": true,
       "group": "macOS 原生源"
     },
@@ -44,9 +48,33 @@
       "key": "include_reminders",
       "type": "boolean",
       "label": "同时读取 Apple 提醒事项",
-      "description": "可选拉取 macOS Reminders 未完成及近期完成事项。",
+      "description": "拉取 macOS Reminders 未完成事项，并在后续轮询中同步改期、完成与删除取消状态（已授 EventKit 权限时约 200ms 完成）。",
       "default": false,
       "group": "macOS 原生源"
+    },
+    {
+      "key": "include_completed_reminders",
+      "type": "boolean",
+      "label": "补充近期已完成提醒（历史轨迹）",
+      "description": "可选额外拉取回溯窗口内近期已完成的提醒事项（默认仅跟踪已入库未完成事项的完成/取消状态迁移）。",
+      "default": false,
+      "group": "macOS 原生源"
+    },
+    {
+      "key": "skip_holiday_calendars",
+      "type": "boolean",
+      "label": "跳过纯公共节假日订阅日历",
+      "description": "默认跳过 US Holidays / 中国大陆节假日 等公共假期日历，显著提升同步速度并避免节假日条目挤占活跃上下文；关闭后仍会自动降权为低信号且不污染项目列表。",
+      "default": true,
+      "group": "降噪过滤"
+    },
+    {
+      "key": "exclude_calendars",
+      "type": "string_list",
+      "label": "排除指定日历名称",
+      "description": "按名称（不区分大小写）排除不需要同步的日历。",
+      "default": [],
+      "group": "降噪过滤"
     },
     {
       "key": "ics_dirs",
@@ -77,7 +105,7 @@
     {
       "id": "sync",
       "label": "立即同步日历与提醒",
-      "description": "读取 .ics 文件夹与 macOS 本地日历事件并幂等写入 Raw Memory。",
+      "description": "读取 .ics 文件夹与 macOS 本地日历/提醒事项并幂等写入 Raw Memory。",
       "command": [
         "python3",
         "{plugin_dir}/scripts/sync.py"

@@ -1,0 +1,126 @@
+{
+  "meetings": [
+    {
+      "meeting_id": "mtg_demo_20261220_01",
+      "meeting_no": "482910374",
+      "topic": "Sprint 42 Architecture & Voice Pipeline Review",
+      "start_time": "2026-12-20T02:00:00Z",
+      "end_time": "2026-12-20T02:45:00Z",
+      "calendar_event_id": "cal_evt_demo_sprint42",
+      "url": "https://example.feishu.invalid/vc/meeting/mtg_demo_20261220_01",
+      "organizer": {
+        "name": "Alex Chen",
+        "open_id": "ou_demo_alex",
+        "role": "host"
+      },
+      "participants": [
+        {
+          "name": "Alex Chen",
+          "open_id": "ou_demo_alex",
+          "role": "host",
+          "join_time": "2026-12-20T02:00:05Z",
+          "leave_time": "2026-12-20T02:45:00Z"
+        },
+        {
+          "name": "Sam Rivera",
+          "open_id": "ou_demo_sam",
+          "role": "participant",
+          "join_time": "2026-12-20T02:01:10Z",
+          "leave_time": "2026-12-20T02:44:30Z"
+        },
+        {
+          "name": "Jordan Lin",
+          "open_id": "ou_demo_jordan",
+          "role": "participant",
+          "join_time": "2026-12-20T02:02:00Z",
+          "leave_time": "2026-12-20T02:45:00Z"
+        }
+      ],
+      "note_id": "note_demo_20261220_01",
+      "note_display_type": "normal",
+      "note_doc_token": "doxcn_demo_note_001",
+      "note_doc_title": "Sprint 42 Architecture Review Notes",
+      "note_doc_url": "https://example.feishu.invalid/docx/doxcn_demo_note_001",
+      "verbatim_doc_token": "doxcn_demo_verbatim_001",
+      "shared_doc_tokens": [
+        {
+          "token": "doxcn_demo_rfc_042",
+          "title": "RFC-042 Voice-Meeting Correlation",
+          "url": "https://example.feishu.invalid/docx/doxcn_demo_rfc_042"
+        }
+      ],
+      "minute_token": "obcn_demo_min_001",
+      "summary": "Team agreed to correlate local voice segments with overlapping calendar and meeting records without mutating L0 transcripts.",
+      "todos": [
+        {
+          "content": "Ship deterministic voice-to-meeting time-window correlator and tests",
+          "owner": "Alex Chen",
+          "is_done": false,
+          "due": "2026-12-26"
+        },
+        {
+          "content": "Verify 3-pass idempotency on meetings.lark connector fixtures",
+          "owner": "Sam Rivera",
+          "is_done": true
+        }
+      ],
+      "chapters": [
+        {
+          "title": "Voice and Meeting Time-Window Overlap",
+          "summary": "Reviewed 5-minute boundary grace and privacy fail-closed rules.",
+          "start_ms": 0
+        },
+        {
+          "title": "Multi-Factor Speaker Review Context",
+          "summary": "Combined candidate participants, adjacent turns, and anonymous acoustic slots.",
+          "start_ms": 1200000
+        }
+      ],
+      "keywords": [
+        "voice",
+        "meeting-correlation",
+        "speaker-review",
+        "local-only"
+      ],
+      "transcript_source": "minutes",
+      "transcript": "Alex Chen 00:00:12.100\nLet us keep L0 immutable and emit derived overlap links plus candidate participant hints.\nSam Rivera 00:00:25.450\nAgreed. Candidate names should never overwrite anonymous speaker slots automatically.\nJordan Lin 00:00:41.000\nAlso ensure local_only meetings never leak into shareable voice curation prompts."
+    },
+    {
+      "meeting_id": "mtg_demo_20261221_02",
+      "meeting_no": "739102845",
+      "topic": "Release Readiness & Scope Checklist",
+      "start_time": "2026-12-21T06:30:00Z",
+      "end_time": "2026-12-21T07:00:00Z",
+      "organizer": {
+        "name": "Sam Rivera",
+        "open_id": "ou_demo_sam",
+        "role": "host"
+      },
+      "participants": [
+        {
+          "name": "Sam Rivera",
+          "open_id": "ou_demo_sam",
+          "role": "host"
+        },
+        {
+          "name": "Jordan Lin",
+          "open_id": "ou_demo_jordan",
+          "role": "participant"
+        }
+      ],
+      "note_id": "note_demo_20261221_02",
+      "note_display_type": "unified",
+      "note_doc_token": "doxcn_demo_note_002",
+      "summary": "Confirmed release checklist and read-only CLI permission degradation.",
+      "todos": [
+        {
+          "content": "Document required user scopes for vc, minutes, note, and docs",
+          "owner": "Jordan Lin",
+          "is_done": false
+        }
+      ],
+      "transcript_source": "note_unified",
+      "transcript": "Sam Rivera 00:01:05.000\nWhen user auth is missing, the connector should return not_configured cleanly.\nJordan Lin 00:01:18.200\nConfirmed, I will add unit tests for missing CLI, missing user auth, and timeouts."
+    }
+  ]
+}

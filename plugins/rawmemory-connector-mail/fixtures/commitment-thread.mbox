@@ -1,0 +1,54 @@
+From partner@example.invalid Tue Jun 16 09:00:00 2026
+From: Partner <partner@example.invalid>
+To: Maintainer <maintainer@example.invalid>
+Subject: Release checklist review
+Date: Tue, 16 Jun 2026 09:00:00 +0000
+Message-ID: <fixture-thread-001@example.invalid>
+Received: from relay.example.invalid by mx.example.invalid; Tue, 16 Jun 2026 09:00:00 +0000
+DKIM-Signature: v=1; a=rsa-sha256; d=example.invalid; b=STRIP_THIS_SIGNATURE
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="fixture-boundary-1"
+
+--fixture-boundary-1
+Content-Type: text/plain; charset="utf-8"
+
+Hi Maintainer,
+
+Could you please review the attached release checklist by Friday (2026-06-19)?
+
+Thanks,
+Partner
+--fixture-boundary-1
+Content-Type: application/pdf; name="release_checklist_v1.pdf"
+Content-Disposition: attachment; filename="release_checklist_v1.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJcOkw7zDtsOfCg==
+--fixture-boundary-1--
+
+From maintainer@example.invalid Tue Jun 16 10:15:00 2026
+From: Maintainer <maintainer@example.invalid>
+To: Partner <partner@example.invalid>
+Subject: Re: Release checklist review
+Date: Tue, 16 Jun 2026 10:15:00 +0000
+Message-ID: <fixture-thread-002@example.invalid>
+In-Reply-To: <fixture-thread-001@example.invalid>
+References: <fixture-thread-001@example.invalid>
+Content-Type: text/plain; charset="utf-8"
+
+Sure, I will review and send comments before 2026-06-19.
+
+> On Tue, 16 Jun 2026, Partner wrote:
+> Could you please review the attached release checklist by Friday?
+
+From partner@example.invalid Wed Jun 17 08:30:00 2026
+From: Partner <partner@example.invalid>
+To: Maintainer <maintainer@example.invalid>
+Subject: Re: Release checklist review
+Date: Wed, 17 Jun 2026 08:30:00 +0000
+Message-ID: <fixture-thread-003@example.invalid>
+In-Reply-To: <fixture-thread-002@example.invalid>
+References: <fixture-thread-001@example.invalid> <fixture-thread-002@example.invalid>
+Content-Type: text/plain; charset="utf-8"
+
+Update: let's postpone the review deadline to 2026-06-22 and update the scope to include v2 tests.
