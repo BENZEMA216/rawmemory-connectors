@@ -1,0 +1,105 @@
+{
+  "schema_version": 2,
+  "id": "rawmemory-connector-lark-calendar",
+  "name": "飞书日历与任务连接器",
+  "version": "0.2.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-lark-calendar",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "基于官方 lark-cli 只读拉取飞书日历日程（含重复实例展开、时区、全天日程、参会 RSVP accepted/declined、改期与取消状态同步）及飞书任务（截止期、里程碑、完成与取消状态迁移），严格遵循 v2 live_state 契约，默认 local_only。",
+  "disclaimer": "本插件为社区维护的独立只读连接器，仅通过用户自行授权登录的官方 lark-cli 读取本人可见的飞书日历与任务，不存储任何 Token 或密码，默认严格 local_only，与飞书 / ByteDance 无官方关联。",
+  "source_namespace": "calendar.lark",
+  "icon": "calendar",
+  "default_privacy": "local_only",
+  "max_body_chars": 65536,
+  "rate_cap_per_sync": 2000,
+  "consumption_mode": "live_state",
+  "default_ttl_hours": 336,
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "lark_calendar_agenda",
+    "lark_calendar_rsvp",
+    "lark_my_tasks",
+    "lark_related_tasks",
+    "content_hash_updates",
+    "ttl_live_state"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "sync_calendar",
+      "type": "boolean",
+      "label": "同步飞书日程",
+      "description": "通过 `lark-cli calendar +agenda --as user` 拉取时间窗口内已展开的日程实例与 RSVP 状态。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "calendar_ids",
+      "type": "string_list",
+      "label": "可选：指定额外日历 ID",
+      "description": "留空时仅同步主日历；填写额外日历 ID 可一并同步共享日历。",
+      "default": [],
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_tasks",
+      "type": "boolean",
+      "label": "同步分配给我的飞书任务",
+      "description": "通过 `lark-cli task +get-my-tasks --as user` 拉取未完成与已完成任务，确保状态与截止期实时更新。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "include_related_tasks",
+      "type": "boolean",
+      "label": "同时同步与我相关的飞书任务",
+      "description": "可选额外拉取 `lark-cli task +get-related-tasks --as user`（我创建/关注的任务，按 guid 去重）。",
+      "default": false,
+      "group": "同步范围"
+    },
+    {
+      "key": "include_declined_events",
+      "type": "boolean",
+      "label": "同步已拒绝/已取消日程的退出状态",
+      "description": "保留已拒绝与已取消日程的过期更新（valid_until < now），确保原活跃日程即时退出 live_state。",
+      "default": true,
+      "group": "状态治理"
+    },
+    {
+      "key": "days_back",
+      "type": "string",
+      "label": "回溯天数",
+      "description": "向前同步多少天内的飞书日程（默认 14 天）。",
+      "default": "14",
+      "group": "时间窗口"
+    },
+    {
+      "key": "days_ahead",
+      "type": "string",
+      "label": "前瞻天数",
+      "description": "向后同步未来多少天内的飞书日程（默认 14 天）。",
+      "default": "14",
+      "group": "时间窗口"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步飞书日历与任务",
+      "description": "通过官方 lark-cli 拉取飞书日程与待办任务并按 v2 live_state 契约写入本地 Raw Memory（默认 local_only）。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

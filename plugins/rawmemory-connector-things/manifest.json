@@ -1,24 +1,31 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "rawmemory-connector-things",
   "name": "Things 3 任务连接器",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-things",
   "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
-  "description": "同步 macOS Things 3 的待办事项、项目、区域与标签（支持官方 AppleScript/JXA 接口、本地 JSON 投放目录与可选只读 SQLite 副本），零写锁冲突。",
+  "description": "同步 macOS Things 3 的待办事项、计划日期（When）、截止日期（Deadline）、项目、区域、标签以及改期/完成/取消状态迁移（支持官方 JXA、本地 JSON 投放目录与可选只读 SQLite 副本），符合 v2 hybrid 上下文契约。",
   "disclaimer": "本插件为社区维护的只读连接器，仅通过 macOS 官方自动化接口或用户显式配置的只读数据库路径读取任务，不修改 Things 数据，与 Cultured Code 无官方关联。",
   "source_namespace": "tasks.things",
   "icon": "tasks",
   "default_privacy": "shareable",
+  "max_body_chars": 65536,
+  "rate_cap_per_sync": 2000,
+  "consumption_mode": "hybrid",
+  "default_ttl_hours": 336,
   "ui_views": [
     "raw_stream"
   ],
   "capabilities": [
     "things_jxa_read",
     "things_sqlite_readonly_copy",
-    "things_json_inbox"
+    "things_json_inbox",
+    "content_hash_updates",
+    "ttl_live_state",
+    "deadline_and_schedule_tracking"
   ],
   "platforms": [
     "darwin",
@@ -30,7 +37,7 @@
       "key": "use_jxa",
       "type": "boolean",
       "label": "启用 Things 3 官方自动化接口 (JXA)",
-      "description": "在 macOS 上通过 osascript 只读拉取 Today / Inbox / Anytime / Upcoming 待办（带 12 秒超时，不阻塞）。",
+      "description": "在 macOS 上通过 osascript 只读拉取 Today / Inbox / Anytime / Upcoming / Someday / Logbook 待办（带 12 秒超时，不阻塞，Things 未运行时自动跳过）。",
       "default": true,
       "group": "采集方式"
     },
@@ -38,7 +45,15 @@
       "key": "include_completed",
       "type": "boolean",
       "label": "包含近期已完成事项",
-      "description": "同时同步 Logbook 中近期已完成的任务。",
+      "description": "同步 Logbook 中近期已完成任务（自动过期退出 live_state，同时保留历史完成轨迹）。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "include_canceled",
+      "type": "boolean",
+      "label": "包含已取消事项状态迁移",
+      "description": "同步已取消/已移入废纸篓的任务状态，确保原活跃任务及时退出 live_state。",
       "default": true,
       "group": "同步范围"
     },
@@ -63,7 +78,7 @@
     {
       "id": "sync",
       "label": "立即同步 Things 3 任务",
-      "description": "读取 Things 3 待办与项目并幂等写入 Raw Memory。",
+      "description": "读取 Things 3 待办、计划日期与截止期并按 v2 契约幂等写入 Raw Memory。",
       "command": [
         "python3",
         "{plugin_dir}/scripts/sync.py"

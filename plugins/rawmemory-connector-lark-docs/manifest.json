@@ -1,0 +1,128 @@
+{
+  "schema_version": 2,
+  "id": "rawmemory-connector-lark-docs",
+  "name": "飞书云文档与 Wiki 连接器 (v2)",
+  "version": "0.2.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-lark-docs",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "通过官方本地 lark-cli 只读增量同步近期编辑、批注、访问的飞书云文档（Docx/Doc/Bitable/Sheet）与 Wiki 知识库节点及 Markdown 正文，自动区分信号强弱（浏览/批注/编辑/知识库发布）并建立跨源文档锚点。",
+  "disclaimer": "本插件为独立社区连接器，仅在用户主动授权官方 lark-cli 后以只读方式拉取云文档与 Wiki 内容，默认 local_only 隐私策略，绝不修改云端文档或窃取登录态，与飞书/Lark 官方无从属关系。",
+  "source_namespace": "docs.lark",
+  "icon": "doc",
+  "default_privacy": "local_only",
+  "max_body_chars": 120000,
+  "rate_cap_per_sync": 500,
+  "consumption_mode": "narrative",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "recent_docs_search",
+    "wiki_space_sync",
+    "full_markdown_fetch",
+    "incremental_content_hash",
+    "signal_strength_classification",
+    "cross_source_anchors"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "days_back",
+      "type": "string",
+      "label": "回溯天数",
+      "description": "同步最近 N 天内编辑、评论或打开过的飞书云文档（1-90 天）。",
+      "default": "14",
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_edited_docs",
+      "type": "boolean",
+      "label": "同步近期编辑文档（高信号）",
+      "description": "拉取近期由本人编辑的云文档（标记为 authored / edited）。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_commented_docs",
+      "type": "boolean",
+      "label": "同步近期评论批注文档（高信号）",
+      "description": "拉取近期本人发表评论或批注的文档（标记为 annotated）。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_opened_docs",
+      "type": "boolean",
+      "label": "同步近期浏览文档（低信号参考）",
+      "description": "拉取近期打开阅读过的文档，并严格标记为 passive / viewed 低信号。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_wiki_spaces",
+      "type": "boolean",
+      "label": "同步 Wiki 知识库节点",
+      "description": "扫描可访问的 Wiki 空间与个人文档库节点，建立知识库发布信号与层级锚点。",
+      "default": true,
+      "group": "Wiki 知识库"
+    },
+    {
+      "key": "wiki_space_ids",
+      "type": "string_list",
+      "label": "指定 Wiki 空间 ID（可选）",
+      "description": "留空则自动通过 lark-cli wiki +space-list 发现全部可访问空间。",
+      "default": [],
+      "group": "Wiki 知识库"
+    },
+    {
+      "key": "include_my_library",
+      "type": "boolean",
+      "label": "包含个人文档库 (my_library)",
+      "description": "未指定 wiki_space_ids 时同时拉取个人知识库节点。",
+      "default": true,
+      "group": "Wiki 知识库"
+    },
+    {
+      "key": "fetch_doc_body",
+      "type": "boolean",
+      "label": "增量拉取 Docx/Wiki 正文",
+      "description": "对新增或更新时间变化的 Docx/Doc 文档调用 lark-cli docs +fetch 获取 Markdown 正文，未变更文档自动跳过。",
+      "default": true,
+      "group": "正文与性能"
+    },
+    {
+      "key": "max_docs_per_sync",
+      "type": "string",
+      "label": "单次最大同步文档数",
+      "description": "限制单次推送的最大文档与节点数量（默认 40）。",
+      "default": "40",
+      "group": "正文与性能"
+    },
+    {
+      "key": "max_body_fetches_per_sync",
+      "type": "string",
+      "label": "单次最大正文抓取数",
+      "description": "限制单次调用 docs +fetch 的文档数量以控制耗时与速率（默认 15）。",
+      "default": "15",
+      "group": "正文与性能"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步飞书云文档与 Wiki",
+      "description": "通过官方 lark-cli 只读增量同步飞书云文档与 Wiki 节点（默认 local_only）。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

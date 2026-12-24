@@ -4,10 +4,14 @@
 Hardened for macOS iCloud Drive / TCC-protected vaults & v2 Context Contract:
   - Scans each discovered vault in an isolated short-timeout subprocess so a single
     cloud-evicted or TCC-blocked folder never stalls other healthy local vaults.
-  - Uses incremental mtime + content_hash checkpoint so edited notes re-sync with
-    an updated `provenance.content_hash` while untouched notes are skipped.
-  - Filters empty and template-only notes via `is_low_signal_empty` before ingest.
-  - Emits `signal_hint` and `project_hint` under `consumption_mode: narrative`.
+  - Performs full-vault lightweight stat inventory `(mtime_ns, size)` on every tick
+    so newly created or edited notes anywhere in a large vault are ALWAYS detected
+    immediately (never hidden behind historical pagination offsets).
+  - Surfaces explicit iCloud `dataless` placeholder skip counts instead of reporting
+    false-green empty vaults silently.
+  - Extracts YAML Frontmatter, `#tags`, structured `[[wiki-links]]` reference graph,
+    active `==highlight==` annotations, callout types, and unified `signal_strength` /
+    `artifact_stage` metadata under `consumption_mode: narrative`.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
+    publication_declared,
     PluginRuntime,
     decode_text,
     is_low_signal_empty,
@@ -37,9 +42,20 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-obsidian"
 SOURCE_NS = "notes.obsidian"
 DEFAULT_PRIVACY = "shareable"
+PARSER_VERSION = 3
+MAX_CHECKPOINT_ENTRIES = 50000
+MAX_INVENTORY_FILES = 50000
+IDLE_VERIFY_SLICE = 16
 
-WIKILINK_RE = re.compile(r"!?\[\[([^\[\]|#\n]+)(#[^\[\]|\n]*)?(?:\|([^\[\]\n]*))?\]\]")
+WIKILINK_RE = re.compile(r"(!?)\[\[([^\[\]|#\n]+)(#[^\[\]|\n]*)?(?:\|([^\[\]\n]*))?\]\]")
 CALLOUT_RE = re.compile(r"^(\s*>+\s*)\[![\w-]+\][+-]?\s*")
+CALLOUT_TYPE_RE = re.compile(r"^\s*>+\s*\[!([\w-]+)\][+-]?\s*")
+INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+HIGHLIGHT_RE = re.compile(
+    r"(?<![A-Za-z0-9_=`!<>+\-/*%&|^~)\]}])"
+    r"==(?![=\s])([^=\n]{2,300}?)(?<![=\s])=="
+    r"(?![A-Za-z0-9_=`!<>+\-/*%&|^~(\[{])"
+)
 INLINE_TAG_RE = re.compile(r"(?:^|[\s(])#([A-Za-z0-9_\-/\u4e00-\u9fff]{1,48})")
 H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 DEFAULT_EXCLUDES = {
@@ -78,11 +94,25 @@ HIGH_SIGNAL_KEYWORDS = frozenset(
         "总结",
     }
 )
+CLIPPING_KEYWORDS = frozenset(
+    {
+        "clippings",
+        "clipping",
+        "readwise",
+        "bookmarks",
+        "bookmark",
+        "剪藏",
+        "收藏",
+        "摘录",
+    }
+)
 LOW_SIGNAL_KEYWORDS = frozenset(
     {
         "scratch",
         "scratchpad",
         "inbox",
+        "draft",
+        "drafts",
         "clippings",
         "archive",
         "tmp",
@@ -91,6 +121,23 @@ LOW_SIGNAL_KEYWORDS = frozenset(
         "暂存",
     }
 )
+HIGH_SIGNAL_CALLOUTS = frozenset(
+    {
+        "decision",
+        "important",
+        "summary",
+        "abstract",
+        "tldr",
+        "quote",
+        "cite",
+        "tip",
+        "warning",
+        "attention",
+        "note",
+    }
+)
+VALID_SIGNAL_STRENGTHS = frozenset({"passive", "reference", "annotated", "authored", "published"})
+VALID_ARTIFACT_STAGES = frozenset({"viewed", "downloaded", "draft", "annotated", "edited", "exported", "published"})
 
 
 def discover_vaults(configured_paths: List[str]) -> List[Tuple[str, Path]]:
@@ -141,7 +188,7 @@ def discover_vaults(configured_paths: List[str]) -> List[Tuple[str, Path]]:
 
 
 def parse_frontmatter(raw_text: str) -> Tuple[Dict[str, Any], str]:
-    """Minimal pure-stdlib YAML frontmatter parser covering title, tags, aliases."""
+    """Minimal pure-stdlib YAML frontmatter parser covering title, tags, aliases, stage, signal."""
     if not raw_text.startswith("---"):
         return {}, raw_text
     lines = raw_text.splitlines()
@@ -184,17 +231,35 @@ def parse_frontmatter(raw_text: str) -> Tuple[Dict[str, Any], str]:
     return meta, body
 
 
-def clean_markdown(body: str) -> Tuple[str, List[str]]:
-    """Keep display labels in prose and collect link targets separately. Preserve fenced examples."""
-    links = set()
+def extract_markdown_structure(body: str) -> Tuple[str, List[str], Dict[str, Any], List[str], List[str]]:
+    """Clean markdown while extracting wiki-link reference graph, highlights, and callouts.
 
-    def label(match):
-        target = match[1].strip()
+    Preserves fenced code blocks (` ``` ` / `~~~`) verbatim without extracting synthetic links.
+    """
+    links: set = set()
+    embeds: set = set()
+    heading_refs: set = set()
+    annotations: List[str] = []
+    seen_annotations: set = set()
+    callout_types: set = set()
+    total_link_refs = 0
+
+    def label(match: re.Match) -> str:
+        nonlocal total_link_refs
+        is_embed = match.group(1) == "!"
+        target = match.group(2).strip()
+        heading = (match.group(3) or "").strip()
+        alias = (match.group(4) or "").strip()
         if target:
+            total_link_refs += 1
             links.add(target)
-        return (match[3] or "").strip() or target + (match[2] or "")
+            if is_embed:
+                embeds.add(target)
+            if heading:
+                heading_refs.add(f"{target}{heading}")
+        return alias or (target + heading)
 
-    lines = []
+    lines: List[str] = []
     fence = ""
     for line in body.splitlines():
         marker = line.lstrip()[:3]
@@ -202,10 +267,33 @@ def clean_markdown(body: str) -> Tuple[str, List[str]]:
             if not fence or marker == fence:
                 fence = "" if fence else marker
         elif not fence:
+            cm = CALLOUT_TYPE_RE.match(line)
+            if cm:
+                callout_types.add(cm.group(1).strip().lower())
             line = CALLOUT_RE.sub(r"\1", line)
             line = WIKILINK_RE.sub(label, line)
+            line_no_code = INLINE_CODE_RE.sub(" ", line)
+            for hm in HIGHLIGHT_RE.finditer(line_no_code):
+                excerpt = hm.group(1).strip()
+                if excerpt and excerpt not in seen_annotations and len(annotations) < 20:
+                    seen_annotations.add(excerpt)
+                    annotations.append(excerpt)
         lines.append(line)
-    return "\n".join(lines), sorted(links)[:40]
+
+    sorted_links = sorted(links)[:40]
+    wikilink_graph: Dict[str, Any] = {
+        "targets": sorted_links,
+        "embeds": sorted(embeds)[:20],
+        "heading_refs": sorted(heading_refs)[:20],
+        "outgoing_count": total_link_refs,
+    }
+    return "\n".join(lines), sorted_links, wikilink_graph, annotations, sorted(callout_types)[:12]
+
+
+def clean_markdown(body: str) -> Tuple[str, List[str]]:
+    """Keep display labels in prose and collect link targets separately. Preserve fenced examples."""
+    cleaned, links, _, _, _ = extract_markdown_structure(body)
+    return cleaned, links
 
 
 SF_DATALESS = 0x40000000  # macOS APFS / FileProvider cloud-evicted placeholder
@@ -220,17 +308,18 @@ def is_cloud_dataless(st: os.stat_result) -> bool:
     return False
 
 
-def scan_vault_notes_direct(
+def scan_vault_inventory_direct(
     vault_dir: Path,
     exclude_folders: set,
-    max_files: int,
-    offset: int = 0,
-) -> List[Tuple[float, str]]:
-    """Return [(mtime, rel_posix_path)] sorted newest-first inside one vault."""
+    max_inventory: int = MAX_INVENTORY_FILES,
+) -> Dict[str, Any]:
+    """Walk one vault and return full newest-first `[(mtime_ns, size, rel)]` + dataless count."""
     if vault_dir.is_symlink() or not vault_dir.is_dir():
-        return []
-    collected: List[Tuple[float, str]] = []
-    for dirpath, dirnames, filenames in os.walk(str(vault_dir)):
+        return {"files": [], "dataless": 0, "total_md": 0}
+    collected: List[Tuple[int, int, str]] = []
+    dataless_count = 0
+    total_md = 0
+    for dirpath, dirnames, filenames in os.walk(str(vault_dir), followlinks=False):
         dirnames[:] = sorted(
             d for d in dirnames if d not in exclude_folders and not d.startswith(".")
         )
@@ -242,12 +331,35 @@ def scan_vault_notes_direct(
                 st = full.lstat()
             except OSError:
                 continue
-            if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > 2 * 1024 * 1024 or is_cloud_dataless(st):
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            total_md += 1
+            if is_cloud_dataless(st):
+                dataless_count += 1
+                continue
+            if st.st_size == 0 or st.st_size > 2 * 1024 * 1024:
                 continue
             rel = full.relative_to(vault_dir).as_posix()
-            collected.append((st.st_mtime, rel))
-    collected.sort(key=lambda item: (-item[0], item[1]))
-    return collected[offset:offset + max_files]
+            mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+            collected.append((int(mtime_ns), int(st.st_size), rel))
+    collected.sort(key=lambda item: (-item[0], item[2]))
+    return {
+        "files": collected[:max_inventory],
+        "dataless": dataless_count,
+        "total_md": total_md,
+    }
+
+
+def scan_vault_notes_direct(
+    vault_dir: Path,
+    exclude_folders: set,
+    max_files: int,
+    offset: int = 0,
+) -> List[Tuple[float, str]]:
+    """Return [(mtime, rel_posix_path)] sorted newest-first inside one vault."""
+    inv = scan_vault_inventory_direct(vault_dir, exclude_folders)
+    rows = [(mtime_ns / 1_000_000_000.0, rel) for mtime_ns, _, rel in inv["files"]]
+    return rows[offset : offset + max_files]
 
 
 def scan_vault_isolated(
@@ -257,15 +369,14 @@ def scan_vault_isolated(
     timeout_s: float = 4.0,
     offset: int = 0,
 ) -> Tuple[List[Tuple[float, str]], Optional[str]]:
-    """Scan a single vault in a short-timeout child process to prevent macOS TCC/iCloud hangs."""
+    """Scan a single vault slice in a short-timeout child process (legacy helper)."""
     rc, stdout, _ = run_cmd_safe(
         [
             sys.executable,
             str(Path(__file__).resolve()),
             "--scan-vault",
             str(vault_dir),
-            "--exclude",
-            ",".join(sorted(exclude_folders)),
+            f"--exclude={','.join(sorted(exclude_folders))}",
             "--max-files",
             str(max_files),
             "--offset",
@@ -284,12 +395,135 @@ def scan_vault_isolated(
         return [], "vault_scan_parse_error"
 
 
+def scan_vault_inventory_isolated(
+    vault_dir: Path,
+    exclude_folders: set,
+    timeout_s: float = 8.0,
+    max_inventory: int = MAX_INVENTORY_FILES,
+) -> Tuple[List[Tuple[int, int, str]], int, Optional[str]]:
+    """Scan a single vault's full lightweight stat inventory in an isolated child process."""
+    rc, stdout, _ = run_cmd_safe(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--scan-inventory",
+            str(vault_dir),
+            f"--exclude={','.join(sorted(exclude_folders))}",
+            "--max-files",
+            str(max_inventory),
+        ],
+        timeout_s=timeout_s,
+    )
+    if rc == 124:
+        return [], 0, "vault_scan_timeout (疑似受 macOS TCC 权限或 iCloud 云端占位阻塞，已自动跳过以保障其余 Vault 同步)"
+    if rc != 0:
+        return [], 0, f"vault_scan_skipped(rc={rc})"
+    try:
+        payload = json.loads(stdout.strip() or "{}")
+        if not isinstance(payload, dict):
+            return [], 0, "vault_scan_parse_error"
+        raw_files = payload.get("files") or []
+        rows = [
+            (int(r[0]), int(r[1]), str(r[2]))
+            for r in raw_files
+            if isinstance(r, list) and len(r) == 3
+        ]
+        dataless = int(payload.get("dataless") or 0)
+        return rows, dataless, None
+    except (ValueError, TypeError):
+        return [], 0, "vault_scan_parse_error"
+
+
 def _is_template_frontmatter(meta: Dict[str, Any]) -> bool:
     if str(meta.get("template") or "").strip().lower() in {"true", "yes", "1"}:
         return True
     if str(meta.get("type") or "").strip().lower() in {"template", "templater"}:
         return True
     return False
+
+
+def _collect_note_tokens(rel: str, tags: List[str]) -> set:
+    tokens = {t.lower().split("/")[0] for t in tags if t}
+    for part in Path(rel).parts:
+        for tok in re.split(r"[^a-zA-Z0-9\u4e00-\u9fff]+", part.lower()):
+            if tok:
+                tokens.add(tok)
+    return tokens
+
+
+def classify_note_signal_detail(
+    meta: Dict[str, Any],
+    rel: str,
+    body: str,
+    tags: List[str],
+    wikilinks: List[str],
+    annotations: Optional[List[str]] = None,
+    callout_types: Optional[List[str]] = None,
+) -> Tuple[str, str, str]:
+    """Classify Obsidian note into `(signal_hint, signal_strength, artifact_stage)`."""
+    ann_list = annotations or []
+    callouts = set(callout_types or [])
+    tokens = _collect_note_tokens(rel, tags)
+
+    explicit_hint = str(meta.get("signal") or meta.get("signal_hint") or "").strip().lower()
+    explicit_strength = str(meta.get("signal_strength") or "").strip().lower()
+    explicit_stage = str(meta.get("artifact_stage") or meta.get("stage") or "").strip().lower()
+    status = str(meta.get("status") or "").strip().lower()
+    is_pinned = str(meta.get("pinned") or "").strip().lower() in {"true", "yes", "1"}
+    has_active_annotation = bool(ann_list) or bool(callouts & HIGH_SIGNAL_CALLOUTS)
+    is_clipping = bool(tokens & CLIPPING_KEYWORDS)
+    is_published = publication_declared(meta)
+    is_high_authored = (
+        is_pinned
+        or status in {"decision", "rfc", "spec", "active"}
+        or bool(tokens & HIGH_SIGNAL_KEYWORDS)
+    )
+    is_draft = (status in {"draft", "wip", "inbox"} or bool(tokens & (LOW_SIGNAL_KEYWORDS - CLIPPING_KEYWORDS))
+                or str(meta.get("draft", "")).lower() in {"true", "yes", "1"})
+
+    # Determine artifact_stage
+    if explicit_stage in VALID_ARTIFACT_STAGES and explicit_stage != "published":
+        stage = explicit_stage
+    elif is_published:
+        stage = "published"
+    elif is_clipping and has_active_annotation:
+        stage = "annotated"
+    elif is_clipping:
+        stage = "downloaded"
+    elif has_active_annotation and not is_high_authored:
+        stage = "annotated"
+    elif is_draft:
+        stage = "draft"
+    else:
+        stage = "edited"
+
+    # Determine signal_strength
+    if explicit_strength in VALID_SIGNAL_STRENGTHS and explicit_strength != "published":
+        strength = explicit_strength
+    elif stage == "published":
+        strength = "published"
+    elif stage == "annotated" or has_active_annotation:
+        strength = "authored" if is_high_authored else "annotated"
+    elif stage == "downloaded":
+        strength = "reference"
+    else:
+        strength = "authored"
+
+    # Determine v2 signal_hint ('high' | 'normal' | 'low')
+    if explicit_hint in {"high", "normal", "low"}:
+        hint = explicit_hint
+    elif is_pinned or is_published or is_high_authored or has_active_annotation:
+        hint = "high"
+    elif is_clipping or (tokens & LOW_SIGNAL_KEYWORDS):
+        hint = "low"
+    elif len(body) >= 400 and (len(wikilinks) >= 2 or len(tags) >= 2):
+        hint = "high"
+    elif len(body) < 80 and not wikilinks and not tags:
+        hint = "low"
+    else:
+        hint = "normal"
+
+    return hint, strength, stage
 
 
 def classify_note_signal(
@@ -300,32 +534,8 @@ def classify_note_signal(
     wikilinks: List[str],
 ) -> str:
     """Classify Obsidian note importance into v2 signal_hint ('high' | 'normal' | 'low')."""
-    explicit = str(meta.get("signal") or meta.get("signal_hint") or "").strip().lower()
-    if explicit in {"high", "normal", "low"}:
-        return explicit
-
-    if str(meta.get("pinned") or "").strip().lower() in {"true", "yes", "1"}:
-        return "high"
-
-    status = str(meta.get("status") or "").strip().lower()
-    if status in {"decision", "rfc", "spec", "active", "accepted"}:
-        return "high"
-
-    tokens = {t.lower().split("/")[0] for t in tags if t}
-    for part in Path(rel).parts:
-        for tok in re.split(r"[^a-zA-Z0-9\u4e00-\u9fff]+", part.lower()):
-            if tok:
-                tokens.add(tok)
-
-    if tokens & HIGH_SIGNAL_KEYWORDS:
-        return "high"
-    if tokens & LOW_SIGNAL_KEYWORDS:
-        return "low"
-    if len(body) >= 400 and (len(wikilinks) >= 2 or len(tags) >= 2):
-        return "high"
-    if len(body) < 80 and not wikilinks and not tags:
-        return "low"
-    return "normal"
+    hint, _, _ = classify_note_signal_detail(meta, rel, body, tags, wikilinks)
+    return hint
 
 
 def resolve_project_hint(meta: Dict[str, Any], vault_name: str, rel: str) -> str:
@@ -339,7 +549,13 @@ def resolve_project_hint(meta: Dict[str, Any], vault_name: str, rel: str) -> str
 
 
 def build_note_event(
-    rt: PluginRuntime, mtime: float, vault_name: str, vault_dir: Path, rel: str, *, identity: Optional[str] = None,
+    rt: PluginRuntime,
+    mtime: float,
+    vault_name: str,
+    vault_dir: Path,
+    rel: str,
+    *,
+    identity: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     md_path = vault_dir / rel
     try:
@@ -364,11 +580,11 @@ def build_note_event(
     if not raw_text.strip():
         return None
 
-    meta, body = parse_frontmatter(raw_text)
+    meta, raw_body = parse_frontmatter(raw_text)
     if _is_template_frontmatter(meta):
         return None
 
-    body, wikilinks = clean_markdown(body)
+    body, wikilinks, wikilink_graph, annotations, callout_types = extract_markdown_structure(raw_body)
     h1_match = H1_RE.search(body)
     title = str(meta.get("title") or (h1_match.group(1) if h1_match else md_path.stem)).strip()
     if is_low_signal_empty(title, body):
@@ -383,14 +599,51 @@ def build_note_event(
     tags.extend(m.group(1) for m in INLINE_TAG_RE.finditer(body))
     sorted_tags = sorted({t.strip() for t in tags if t.strip()})
 
-    anchors = [f"vault:{vault_name}", *[f"tag:{t}" for t in sorted_tags[:20]], *[f"link:{w}" for w in wikilinks[:20]]]
+    signal_hint, signal_strength, artifact_stage = classify_note_signal_detail(
+        meta, rel, body, sorted_tags, wikilinks, annotations, callout_types
+    )
+    project_hint = resolve_project_hint(meta, vault_name, rel)
+
+    anchors = [
+        f"vault:{vault_name}",
+        f"stage:{artifact_stage}",
+        f"signal:{signal_strength}",
+        *[f"tag:{t}" for t in sorted_tags[:16]],
+        *[f"link:{w}" for w in wikilinks[:16]],
+        *[f"embed:{e}" for e in wikilink_graph["embeds"][:6]],
+    ]
 
     folder = Path(rel).parent.as_posix()
     if folder == ".":
         folder = ""
 
-    signal_hint = classify_note_signal(meta, rel, body, sorted_tags, wikilinks)
-    project_hint = resolve_project_hint(meta, vault_name, rel)
+    extra_content: Dict[str, Any] = {
+        "wikilinks": wikilinks,
+        "path": rel,
+    }
+    if wikilink_graph["outgoing_count"] > 0:
+        extra_content["wikilink_graph"] = wikilink_graph
+    if annotations:
+        extra_content["annotations"] = annotations
+
+    ev_context: Dict[str, Any] = {
+        "vault": vault_name,
+        "folder": folder,
+        "path": rel,
+        "file_path": rel,
+        "doc_path": rel,
+        "char_len": len(body),
+        "signal_strength": signal_strength,
+        "artifact_stage": artifact_stage,
+        "outgoing_links_count": wikilink_graph["outgoing_count"],
+        "annotation_count": len(annotations),
+    }
+    if callout_types:
+        ev_context["callout_types"] = callout_types
+    if meta.get("aliases"):
+        aliases = meta["aliases"] if isinstance(meta["aliases"], list) else [str(meta["aliases"])]
+        ev_context["aliases"] = [str(a).strip() for a in aliases if str(a).strip()][:10]
+
     source_id = f"obsidian:{sha256_text(f'{identity or vault_name}:{rel}')[:32]}"
     t_start = int(mtime * 1000) if mtime > 0 else now_ms()
     return rt.make_event(
@@ -400,25 +653,68 @@ def build_note_event(
         title=title,
         text=body,
         actor="owner",
-        project=vault_name,
+        project=project_hint or vault_name,
         project_hint=project_hint,
         signal_hint=signal_hint,
         tags=sorted_tags,
-        extra_content={"wikilinks": wikilinks, "path": rel},
-        context={"vault": vault_name, "folder": folder, "path": rel, "char_len": len(body)},
+        extra_content=extra_content,
+        context=ev_context,
         anchors=anchors,
         locator=f"obsidian://open?vault={quote(vault_name, safe='')}&file={quote(rel)}",
-        content_hash_extra={"tags": sorted_tags, "wikilinks": wikilinks},
+        content_hash_extra={
+            "tags": sorted_tags,
+            "wikilinks": wikilinks,
+            "annotations": annotations,
+            "signal_strength": signal_strength,
+            "artifact_stage": artifact_stage,
+        },
     )
+
+
+def _prune_checkpoint_maps(
+    seen_mtimes: Dict[str, int],
+    seen_sizes: Dict[str, int],
+    seen_hashes: Dict[str, str],
+    seen_skipped: Dict[str, int],
+) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, str], Dict[str, int]]:
+    if len(seen_mtimes) > MAX_CHECKPOINT_ENTRIES:
+        newest_keys = sorted(seen_mtimes.items(), key=lambda kv: kv[1], reverse=True)[:MAX_CHECKPOINT_ENTRIES]
+        seen_mtimes = dict(newest_keys)
+        keep_set = set(seen_mtimes.keys())
+        seen_hashes = {k: v for k, v in seen_hashes.items() if k in keep_set}
+        seen_sizes = {k: v for k, v in seen_sizes.items() if k in keep_set}
+    if len(seen_skipped) > MAX_CHECKPOINT_ENTRIES:
+        newest_skip = sorted(seen_skipped.items(), key=lambda kv: kv[1], reverse=True)[:MAX_CHECKPOINT_ENTRIES]
+        seen_skipped = dict(newest_skip)
+    return seen_mtimes, seen_sizes, seen_hashes, seen_skipped
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--scan-vault", default=None)
+    parser.add_argument("--scan-inventory", default=None)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--exclude", default="")
-    parser.add_argument("--max-files", type=int, default=300)
+    parser.add_argument("--max-files", type=int, default=500)
     args, _ = parser.parse_known_args()
+
+    if args.scan_inventory:
+        excl = set(parse_csv_list(args.exclude)) | DEFAULT_EXCLUDES
+        root = Path(args.scan_inventory)
+        if root.is_symlink() or not root.is_dir() or not os.access(root, os.R_OK | os.X_OK):
+            return 2
+        inv = scan_vault_inventory_direct(root, excl, max(1, min(MAX_INVENTORY_FILES, args.max_files)))
+        print(
+            json.dumps(
+                {
+                    "files": [[m, sz, r] for m, sz, r in inv["files"]],
+                    "dataless": inv["dataless"],
+                    "total_md": inv["total_md"],
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     if args.scan_vault:
         excl = set(parse_csv_list(args.exclude)) | DEFAULT_EXCLUDES
@@ -435,30 +731,48 @@ def main() -> int:
         {
             "vault_paths": [],
             "exclude_folders": sorted(DEFAULT_EXCLUDES),
-            "max_files": "300",
+            "max_files": "500",
         }
     )
     exclude = set(parse_csv_list(cfg.get("exclude_folders"))) | DEFAULT_EXCLUDES
     try:
-        max_files = max(1, min(2000, int(str(cfg.get("max_files") or "300").strip())))
+        max_files = max(1, min(2000, int(str(cfg.get("max_files") or "500").strip())))
     except ValueError:
-        max_files = 300
+        max_files = 500
 
     ckpt = {} if rt.is_fixture_mode else rt.load_checkpoint()
     offsets = ckpt.get("offsets") if isinstance(ckpt.get("offsets"), dict) else {}
     bindings = ckpt.get("bindings") if isinstance(ckpt.get("bindings"), dict) else {}
+    seen_mtimes: Dict[str, int] = dict(ckpt.get("seen_mtimes") or {}) if isinstance(ckpt.get("seen_mtimes"), dict) else {}
+    seen_sizes: Dict[str, int] = dict(ckpt.get("seen_sizes") or {}) if isinstance(ckpt.get("seen_sizes"), dict) else {}
+    seen_hashes: Dict[str, str] = dict(ckpt.get("seen_hashes") or {}) if isinstance(ckpt.get("seen_hashes"), dict) else {}
+    seen_skipped: Dict[str, int] = dict(ckpt.get("seen_skipped") or {}) if isinstance(ckpt.get("seen_skipped"), dict) else {}
+    if not rt.is_fixture_mode and ckpt.get("parser_version") != PARSER_VERSION:
+        # Re-evaluate notes once on parser/metadata upgrade without duplicating unchanged hashes.
+        seen_mtimes.clear()
+        seen_sizes.clear()
+        seen_skipped.clear()
+
     identities: Dict[Path, str] = {}
-    pages: Dict[Path, Tuple[str, int, int, bool]] = {}
-    candidates: List[Tuple[float, str, Path, str]] = []
+    dirty_candidates: List[Tuple[int, int, str, Path, str, str]] = []
+    verify_candidates: List[Tuple[int, int, str, Path, str, str]] = []
+    verify_pages: Dict[Path, Tuple[str, int, int, int]] = {}
     notes_msg: List[str] = []
     degraded = False
     turn = ckpt.get("next_vault", 0)
     if type(turn) is not int or turn < 0:
         turn = 0
 
+    total_inventory = 0
+    total_dataless = 0
+    dataless_only_vaults = 0
+
     if rt.is_fixture_mode:
-        for mtime, rel in scan_vault_notes_direct(rt.fixture_dir, exclude, max_files):
-            candidates.append((mtime, "demo-vault", rt.fixture_dir, rel))
+        inv = scan_vault_inventory_direct(rt.fixture_dir, exclude, max_files)
+        total_inventory = len(inv["files"])
+        for mtime_ns, size, rel in inv["files"]:
+            sid = f"obsidian:{sha256_text(f'demo-vault:{rel}')[:32]}"
+            dirty_candidates.append((mtime_ns, size, "demo-vault", rt.fixture_dir, rel, sid))
     else:
         selected = cfg.get("vault_paths")
         if not isinstance(selected, (list, str)) or (
@@ -487,89 +801,152 @@ def main() -> int:
         turn %= len(vaults)
         vaults = vaults[turn:] + vaults[:turn]
         turn = (turn + 1) % len(vaults)
-        page_size = max(64, max_files)
+
         for vname, vdir in vaults:
             if time.monotonic() - t0 > 14.0:
                 degraded = True
                 notes_msg.append("scan_time_budget_reached")
                 break
             key = sha256_text(identities[vdir])
-            offset = offsets.get(key, 0)
-            if type(offset) is not int or offset < 0:
-                offset = 0
-            rows, warn = scan_vault_isolated(vdir, exclude, page_size + 1, timeout_s=4.0, offset=offset)
-            if not warn and offset and not rows:
-                # The vault shrank since the last page. Resume from its current head immediately.
-                offset = 0
-                rows, warn = scan_vault_isolated(vdir, exclude, page_size + 1, timeout_s=4.0)
+            rows, dataless, warn = scan_vault_inventory_isolated(vdir, exclude, timeout_s=8.0)
             if warn:
                 skipped_vaults += 1
                 degraded = True
                 notes_msg.append(warn)
                 continue
             ok_vaults += 1
-            # Preserve each root's scan order. Advance only over rows examined before an acknowledged batch.
-            pages[vdir] = (key, offset, min(len(rows), page_size), len(rows) > page_size)
-            for mtime, rel in rows[:page_size]:
-                candidates.append((mtime, vname, vdir, rel))
-        notes_msg.append(f"vaults_ok={ok_vaults}, vaults_skipped={skipped_vaults}, total_discovered={len(candidates)}")
+            total_inventory += len(rows)
+            total_dataless += dataless
+            if not rows and dataless > 0:
+                dataless_only_vaults += 1
+            identity = identities[vdir]
 
-    # Incremental checkpoint filter (live mode only; fixture mode always submits to prove HubStore idempotency)
-    consumed: Dict[Path, int] = {}
-    seen_mtimes: Dict[str, int] = dict(ckpt.get("seen_mtimes") or {}) if isinstance(ckpt.get("seen_mtimes"), dict) else {}
-    seen_hashes: Dict[str, str] = dict(ckpt.get("seen_hashes") or {}) if isinstance(ckpt.get("seen_hashes"), dict) else {}
-    if ckpt.get("parser_version") != 2:
-        # Re-parse older pages once, including previously garbled text with an unchanged mtime.
-        seen_mtimes.clear()
+            # Priority 1: Scan EVERY resident file's `(mtime_ns, size)` across the whole vault
+            # so newly created or edited notes are NEVER hidden behind historical pagination offsets.
+            unchanged_rows: List[Tuple[int, int, str, str]] = []
+            for mtime_ns, size, rel in rows:
+                sid = f"obsidian:{sha256_text(f'{identity}:{rel}')[:32]}"
+                is_known_valid = (
+                    seen_mtimes.get(sid) == mtime_ns
+                    and sid in seen_hashes
+                    and (sid not in seen_sizes or seen_sizes.get(sid) == size)
+                )
+                is_known_skipped = seen_skipped.get(sid) == mtime_ns
+                if is_known_valid or is_known_skipped:
+                    unchanged_rows.append((mtime_ns, size, rel, sid))
+                else:
+                    dirty_candidates.append((mtime_ns, size, vname, vdir, rel, sid))
+
+            # Priority 2: Small rolling hash-verification window over unchanged rows on idle ticks
+            # so even rare same-timestamp same-byte-length edits are detected cleanly.
+            if unchanged_rows:
+                raw_off = offsets.get(key, 0)
+                offset = raw_off if isinstance(raw_off, int) and 0 <= raw_off < len(unchanged_rows) else 0
+                slice_len = min(IDLE_VERIFY_SLICE, max_files, len(unchanged_rows) - offset)
+                verify_pages[vdir] = (key, offset, slice_len, len(unchanged_rows))
+                for mtime_ns, size, rel, sid in unchanged_rows[offset : offset + slice_len]:
+                    verify_candidates.append((mtime_ns, size, vname, vdir, rel, sid))
+            else:
+                offsets[key] = 0
+
+        notes_msg.append(
+            f"vaults_ok={ok_vaults}, vaults_skipped={skipped_vaults}, "
+            f"total_discovered={total_inventory}, dirty_candidates={len(dirty_candidates)}"
+            + (f", dataless_skipped={total_dataless}" if total_dataless > 0 else "")
+        )
+        if dataless_only_vaults > 0:
+            if total_inventory == 0:
+                degraded = True
+            notes_msg.append(
+                f"icloud_dataless_only_vaults={dataless_only_vaults} "
+                f"({total_dataless} 篇 iCloud 云端占位笔记未下载到本地，已安全跳过以防阻塞)"
+            )
 
     events: List[Dict[str, Any]] = []
     skipped_unchanged = 0
     skipped_empty = 0
-    for mtime, vname, vdir, rel in candidates:
+    verify_consumed: Dict[Path, int] = {}
+
+    # Always process Priority 1 (new / modified / unindexed) candidates first
+    for mtime_ns, size, vname, vdir, rel, sid in dirty_candidates:
         if len(events) >= max_files:
             break
         if not rt.is_fixture_mode and time.monotonic() - t0 > 20.0:
             degraded = True
             notes_msg.append("ingest_time_budget_reached (再次点击同步将继续增量补齐剩余笔记)")
             break
-        consumed[vdir] = consumed.get(vdir, 0) + 1
         identity = identities.get(vdir, vname)
-        sid = f"obsidian:{sha256_text(f'{identity}:{rel}')[:32]}"
-        mtime_ms = int(mtime * 1_000_000)
-        if not rt.is_fixture_mode and seen_mtimes.get(sid) == mtime_ms and sid in seen_hashes:
-            skipped_unchanged += 1
-            continue
+        mtime = mtime_ns / 1_000_000_000.0
         ev = build_note_event(rt, mtime, vname, vdir, rel, identity=identity)
         if ev is None:
             skipped_empty += 1
+            if not rt.is_fixture_mode:
+                seen_skipped[sid] = mtime_ns
             continue
         ev_hash = str((ev.get("provenance") or {}).get("content_hash") or "")
         if not rt.is_fixture_mode and ev_hash and seen_hashes.get(sid) == ev_hash:
-            seen_mtimes[sid] = mtime_ms
+            seen_mtimes[sid] = mtime_ns
+            seen_sizes[sid] = size
+            seen_skipped.pop(sid, None)
             skipped_unchanged += 1
             continue
         events.append(ev)
-        seen_mtimes[sid] = mtime_ms
+        seen_mtimes[sid] = mtime_ns
+        seen_sizes[sid] = size
+        seen_skipped.pop(sid, None)
         if ev_hash:
             seen_hashes[sid] = ev_hash
 
+    # Only run lightweight Priority 2 rolling hash verification when we still have budget & time
+    if not rt.is_fixture_mode and not degraded and len(events) < max_files and not dirty_candidates:
+        for mtime_ns, size, vname, vdir, rel, sid in verify_candidates:
+            if len(events) >= max_files or time.monotonic() - t0 > 18.0:
+                break
+            verify_consumed[vdir] = verify_consumed.get(vdir, 0) + 1
+            identity = identities.get(vdir, vname)
+            mtime = mtime_ns / 1_000_000_000.0
+            ev = build_note_event(rt, mtime, vname, vdir, rel, identity=identity)
+            if ev is None:
+                seen_skipped[sid] = mtime_ns
+                skipped_empty += 1
+                continue
+            ev_hash = str((ev.get("provenance") or {}).get("content_hash") or "")
+            if ev_hash and seen_hashes.get(sid) == ev_hash:
+                seen_mtimes[sid] = mtime_ns
+                seen_sizes[sid] = size
+                skipped_unchanged += 1
+                continue
+            events.append(ev)
+            seen_mtimes[sid] = mtime_ns
+            seen_sizes[sid] = size
+            if ev_hash:
+                seen_hashes[sid] = ev_hash
+
     ingest = rt.post_events(events, chunk_size=40, timeout_s=15.0)
     if not rt.is_fixture_mode:
-        # Keep checkpoint bounded to 10k entries
-        if len(seen_mtimes) > 10000:
-            newest_keys = sorted(seen_mtimes.items(), key=lambda kv: kv[1], reverse=True)[:10000]
-            seen_mtimes = dict(newest_keys)
-            keep_set = set(seen_mtimes.keys())
-            seen_hashes = {k: v for k, v in seen_hashes.items() if k in keep_set}
-        for root, (key, offset, available, more) in pages.items():
-            used = consumed.get(root, 0)
-            offsets[key] = offset + used if more or used < available else 0
-        rt.save_checkpoint({
-            "last_sync_ms": ckpt.get("last_sync_ms", 0) if degraded else now_ms(),
-            "seen_mtimes": seen_mtimes, "seen_hashes": seen_hashes,
-            "parser_version": 2,
-            "offsets": offsets, "bindings": bindings, "next_vault": turn,
-        })
+        seen_mtimes, seen_sizes, seen_hashes, seen_skipped = _prune_checkpoint_maps(
+            seen_mtimes, seen_sizes, seen_hashes, seen_skipped
+        )
+        for root, (key, offset, _slice_len, total_unchanged) in verify_pages.items():
+            used = verify_consumed.get(root, 0)
+            if used > 0:
+                next_off = offset + used
+                offsets[key] = next_off if next_off < total_unchanged else 0
+            elif key not in offsets:
+                offsets[key] = 0
+        rt.save_checkpoint(
+            {
+                "last_sync_ms": ckpt.get("last_sync_ms", 0) if degraded else now_ms(),
+                "seen_mtimes": seen_mtimes,
+                "seen_sizes": seen_sizes,
+                "seen_hashes": seen_hashes,
+                "seen_skipped": seen_skipped,
+                "parser_version": PARSER_VERSION,
+                "offsets": offsets,
+                "bindings": bindings,
+                "next_vault": turn,
+            }
+        )
 
     rt.emit_summary(
         status="degraded" if degraded else "ok",
@@ -578,6 +955,8 @@ def main() -> int:
         extra={
             "skipped_unchanged": skipped_unchanged,
             "skipped_empty": skipped_empty,
+            "dataless_skipped": total_dataless,
+            "dirty_candidates": len(dirty_candidates),
             "elapsed_s": round(time.monotonic() - t0, 2),
         },
     )

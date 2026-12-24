@@ -1,0 +1,142 @@
+{
+  "schema_version": 2,
+  "id": "rawmemory-connector-filesystem",
+  "name": "本地工作成果文件连接器",
+  "version": "0.2.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-filesystem",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
+  "description": "只读增量追踪用户显式配置的本地文档、报告、PDF、设计稿与导出物目录，记录 SHA-256 版本哈希、创建/修改/重命名/导出变化、项目归属与信号强弱（downloaded/draft/edited/exported/published）。",
+  "disclaimer": "本插件为社区维护的只读本地文件连接器，仅扫描用户显式配置的 watch_paths，默认 local_only 隐私策略，严格拒绝符号链接越界、系统目录与密钥凭据文件，不修改磁盘内容。",
+  "source_namespace": "files.local",
+  "icon": "doc",
+  "default_privacy": "local_only",
+  "max_body_chars": 65536,
+  "rate_cap_per_sync": 500,
+  "consumption_mode": "narrative",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "capabilities": [
+    "explicit_watch_paths",
+    "sha256_version_tracking",
+    "rename_move_detection",
+    "o_nofollow_symlink_guard",
+    "pdf_ooxml_text_metadata",
+    "signal_strength_and_artifact_stage",
+    "incremental_hash_sync",
+    "content_hash_updates"
+  ],
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "settings_schema": [
+    {
+      "key": "watch_paths",
+      "type": "string_list",
+      "label": "监控目录（必填，支持绝对路径）",
+      "description": "默认 fail-closed 不扫描全盘。请显式填写工作区文档、Downloads 或 Exports 等目录路径；严禁填入系统目录或敏感凭据目录。",
+      "default": [],
+      "group": "目录范围"
+    },
+    {
+      "key": "exclude_folders",
+      "type": "string_list",
+      "label": "额外忽略目录名",
+      "description": "在内置安全黑名单（.git、node_modules、.venv、.ssh、Vault 等）基础上追加跳过的目录名。",
+      "default": [
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        ".next",
+        ".cache",
+        ".Trash"
+      ],
+      "group": "目录范围"
+    },
+    {
+      "key": "include_extensions",
+      "type": "string_list",
+      "label": "追踪的文件扩展名",
+      "description": "默认覆盖文档、Markdown、PDF、Office 导出物与设计稿，忽略临时与系统文件。",
+      "default": [
+        ".md",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".csv",
+        ".tsv",
+        ".html",
+        ".htm",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".pages",
+        ".numbers",
+        ".fig",
+        ".sketch",
+        ".svg",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ],
+      "group": "文件筛选"
+    },
+    {
+      "key": "max_files",
+      "type": "string",
+      "label": "单次最大同步文件数",
+      "description": "按最新修改时间优先增量推送，防止单次同步过多文件。",
+      "default": "200",
+      "group": "性能控制"
+    },
+    {
+      "key": "max_file_size_mb",
+      "type": "string",
+      "label": "单文件大小上限（MB）",
+      "description": "超过此大小的二进制大文件将被跳过以避免 I/O 阻塞。",
+      "default": "50",
+      "group": "性能控制"
+    },
+    {
+      "key": "max_depth",
+      "type": "string",
+      "label": "目录最大遍历深度",
+      "description": "限制每个监控目录的最大递归层数（1-12）。",
+      "default": "6",
+      "group": "性能控制"
+    },
+    {
+      "key": "extract_text_preview",
+      "type": "boolean",
+      "label": "提取文档摘要与元信息",
+      "description": "对 Markdown、纯文本、OOXML（docx/pptx/xlsx）及 PDF 提取轻量文本摘要与文档属性（纯标准库，不调用外部服务）。",
+      "default": true,
+      "group": "解析设置"
+    }
+  ],
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步本地工作成果文件",
+      "description": "只读增量扫描已配置的本地文档与导出目录并推送到 Raw Memory（默认 local_only）。",
+      "command": [
+        "python3",
+        "{plugin_dir}/scripts/sync.py"
+      ],
+      "args": []
+    }
+  ]
+}

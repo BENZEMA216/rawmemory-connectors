@@ -1,0 +1,110 @@
+{
+  "calendar": [
+    {
+      "event_id": "lark-evt-design-sync-001",
+      "summary": "Architecture Sync: Context Engine v2",
+      "description": "Review calendar and task live_state expiration boundaries.",
+      "status": "confirmed",
+      "self_rsvp_status": "accept",
+      "free_busy_status": "busy",
+      "start_time": {
+        "timestamp": "1798164000",
+        "timezone": "Asia/Shanghai"
+      },
+      "end_time": {
+        "timestamp": "1798167600",
+        "timezone": "Asia/Shanghai"
+      },
+      "location": {
+        "name": "Room 402",
+        "address": "Building A"
+      },
+      "vchat": {
+        "meeting_url": "https://vc.example.invalid/j/100200300"
+      },
+      "app_link": "https://applink.example.invalid/client/calendar/event/detail?key=design-sync-001"
+    },
+    {
+      "event_id": "lark-evt-offsite-002",
+      "summary": "Engineering Planning Day",
+      "description": "All-day quarterly planning workshop.",
+      "status": "tentative",
+      "self_rsvp_status": "tentative",
+      "start_time": {
+        "date": "2026-12-26",
+        "timezone": "Asia/Shanghai"
+      },
+      "end_time": {
+        "date": "2026-12-26",
+        "timezone": "Asia/Shanghai"
+      }
+    },
+    {
+      "event_id": "lark-evt-optional-003",
+      "summary": "Optional Vendor Webinar",
+      "description": "Declined due to scheduling conflict.",
+      "status": "confirmed",
+      "self_rsvp_status": "decline",
+      "start_time": {
+        "timestamp": "1798250400",
+        "timezone": "Asia/Shanghai"
+      },
+      "end_time": {
+        "timestamp": "1798254000",
+        "timezone": "Asia/Shanghai"
+      }
+    },
+    {
+      "event_id": "lark-evt-recurring-004_1798336800",
+      "recurring_event_id": "lark-evt-recurring-004",
+      "is_exception": true,
+      "summary": "Weekly Standup (Moved to Thursday)",
+      "description": "Rescheduled exception instance.",
+      "status": "confirmed",
+      "self_rsvp_status": "accept",
+      "start_time": {
+        "timestamp": "1798336800",
+        "timezone": "Asia/Shanghai"
+      },
+      "end_time": {
+        "timestamp": "1798338600",
+        "timezone": "Asia/Shanghai"
+      }
+    }
+  ],
+  "tasks": [
+    {
+      "guid": "lark-task-release-001",
+      "summary": "Finalize v2 calendar conformance tests",
+      "description": "Verify ordinal BYDAY, BYSETPOS, RSVP decline, and TTL expiry.",
+      "status": "todo",
+      "is_milestone": true,
+      "due": {
+        "timestamp": "1798452000000",
+        "is_all_day": false
+      },
+      "created_at": "1798070400000",
+      "updated_at": "1798110000000",
+      "tasklists": [
+        {
+          "name": "Context Platform"
+        }
+      ],
+      "url": "https://applink.example.invalid/client/todo/task?guid=lark-task-release-001"
+    },
+    {
+      "guid": "lark-task-audit-002",
+      "summary": "Confirm fail-closed local_only privacy default",
+      "description": "Completed security checklist.",
+      "status": "done",
+      "completed_at": "1798095600000",
+      "created_at": "1797984000000",
+      "updated_at": "1798095600000",
+      "tasklists": [
+        {
+          "name": "Security"
+        }
+      ]
+    }
+  ]
+}

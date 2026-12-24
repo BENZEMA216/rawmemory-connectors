@@ -7,7 +7,7 @@
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-github",
   "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
-  "description": "复用本机已登录的官方 gh CLI，只读同步本人参与的 Pull Requests、Issues 与 Starred 仓库到 dev.github，零硬编码 Token。",
+  "description": "复用本机已登录的官方 gh CLI，只读同步 Pull Requests（含 Draft/Merged 生命周期）、Issues、近期 Commits、Workflow/CI Runs、Releases 与 Starred 仓库到 dev.github，零硬编码 Token。",
   "disclaimer": "本插件为社区维护的只读连接器，仅通过用户自行登录的官方 GitHub CLI (`gh`) 读取公开与用户已授权数据，不保存任何 PAT 或密钥，与 GitHub Inc. 无官方关联。",
   "source_namespace": "dev.github",
   "icon": "code",
@@ -23,7 +23,11 @@
     "github_pull_requests",
     "github_reviewed_prs",
     "github_issues",
+    "github_commits",
+    "github_workflow_runs",
+    "github_releases",
     "github_starred_repos",
+    "work_lifecycle",
     "content_hash_updates",
     "ttl_live_state"
   ],
@@ -37,7 +41,7 @@
       "key": "sync_prs",
       "type": "boolean",
       "label": "同步 Pull Requests",
-      "description": "同步本人发起或参与的近期 PR。",
+      "description": "同步本人发起或评审的近期 PR 及 Draft/Merged/Closed 状态流转。",
       "default": true,
       "group": "同步范围"
     },
@@ -50,12 +54,60 @@
       "group": "同步范围"
     },
     {
+      "key": "sync_commits",
+      "type": "boolean",
+      "label": "同步近期 Commits",
+      "description": "同步本人推送到 GitHub 的近期提交记录（历史证据，不占用实时态势槽位）。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_workflows",
+      "type": "boolean",
+      "label": "同步 GitHub Actions / CI 状态",
+      "description": "同步活跃仓库的近期 CI/Workflow 运行结果（失败自动进入实时态势，通过自动归档）。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
+      "key": "sync_releases",
+      "type": "boolean",
+      "label": "同步 GitHub Releases",
+      "description": "同步活跃仓库的 Draft / Pre-release / 正式发布状态流转。",
+      "default": true,
+      "group": "同步范围"
+    },
+    {
       "key": "sync_stars",
       "type": "boolean",
       "label": "同步 Star 仓库",
       "description": "同步近期 Star 的开源项目与简介。",
       "default": true,
       "group": "同步范围"
+    },
+    {
+      "key": "repos",
+      "type": "string_list",
+      "label": "重点监控仓库（可选）",
+      "description": "每行一个 owner/repo；留空时自动从近期 PR/Commit 与最近推送仓库发现。",
+      "default": [],
+      "group": "同步范围"
+    },
+    {
+      "key": "project_map",
+      "type": "string_list",
+      "label": "跨平台项目映射（可选）",
+      "description": "每行一条 owner/repo=project_slug（如 example-org/example-repo=core-app），将 GitHub 仓库映射到统一项目标识。",
+      "default": [],
+      "group": "项目映射"
+    },
+    {
+      "key": "max_repos",
+      "type": "string",
+      "label": "最大活跃仓库数",
+      "description": "拉取 CI Runs 与 Releases 时的仓库数量上限（默认 8，最大 25）。",
+      "default": "8",
+      "group": "性能控制"
     },
     {
       "key": "limit_per_kind",
@@ -70,7 +122,7 @@
     {
       "id": "sync",
       "label": "立即同步 GitHub 活动",
-      "description": "调用本机 gh CLI 增量同步 PR、Issue 与 Starred 仓库。",
+      "description": "调用本机 gh CLI 增量同步 PR、Issue、Commit、CI Runs、Releases 与 Starred 仓库。",
       "command": [
         "python3",
         "{plugin_dir}/scripts/sync.py"

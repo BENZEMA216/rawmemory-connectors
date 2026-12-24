@@ -1,0 +1,6 @@
+Synthetic Vendor Datasheet v2.1
+
+Specifications for ACME-9000 Sensor Module:
+- Operating voltage: 3.3V DC
+- Interface: I2C / SPI
+- Reference datasheet downloaded for hardware compatibility comparison.

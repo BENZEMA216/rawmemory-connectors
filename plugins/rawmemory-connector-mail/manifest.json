@@ -1,17 +1,21 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "rawmemory-connector-mail",
-  "name": "本地邮件归档连接器 (.eml / .mbox / Apple Mail)",
-  "version": "0.1.0",
+  "name": "邮件连接器 (.eml / .mbox / Apple Mail / Gmail & 飞书邮箱 CLI)",
+  "version": "0.2.0",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-mail",
   "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
-  "description": "严格 Fail-Closed (local_only) 邮件连接器：解析本地 .eml/.mbox 邮件归档与可选 Apple Mail (.emlx)，自动剥离 DKIM/Received 鉴权路由头，直接激活核心预设的 email.local 数据源。",
-  "disclaimer": "本插件为社区维护的只读本地邮件解析连接器，所有邮件默认强制 local_only 不出本机、不会自动暴露给外部 AI Agent；不会上传或修改原始邮件文件。",
+  "description": "v2 Context Contract 严格 Fail-Closed (local_only) 邮件连接器：支持本地 .eml/.mbox、可选 Apple Mail (.emlx) 以及本机已授权的官方 Gmail CLI / lark-cli mail 只读同步；补齐 RFC 5322 线程归并、收发方向、已回复/待回复状态、截止期线索与附件元数据，自动剥离 DKIM/Received 鉴权路由头。",
+  "disclaimer": "本插件为社区维护的只读邮件连接器，所有邮件默认强制 local_only 不出本机、不会自动暴露给外部 AI Agent；零硬编码凭据，绝不发送、修改或删除邮件，也不存储附件二进制内容。",
   "source_namespace": "email.local",
   "icon": "mail",
   "default_privacy": "local_only",
+  "consumption_mode": "hybrid",
+  "default_ttl_hours": 336,
+  "max_body_chars": 32768,
+  "rate_cap_per_sync": 500,
   "ui_views": [
     "raw_stream"
   ],
@@ -19,7 +23,13 @@
     "rfc5322_eml_parser",
     "mbox_archive_parser",
     "auth_header_stripping",
-    "optional_apple_mail_emlx"
+    "rfc5322_threading",
+    "reply_state_tracking",
+    "attachment_metadata",
+    "deadline_hints",
+    "optional_apple_mail_emlx",
+    "optional_gmail_cli",
+    "optional_lark_mail_cli"
   ],
   "platforms": [
     "darwin",
@@ -36,6 +46,14 @@
       "group": "本地归档源"
     },
     {
+      "key": "self_emails",
+      "type": "string_list",
+      "label": "本人邮箱地址（用于判断收发方向与已回复状态）",
+      "description": "逗号分隔，例如 me@example.invalid；用于准确识别 inbound/outbound 与 awaiting_reply/replied。",
+      "default": [],
+      "group": "身份与线程归并"
+    },
+    {
       "key": "read_apple_mail_emlx",
       "type": "boolean",
       "label": "启用 Apple Mail 本地信箱读取 (可选)",
@@ -44,10 +62,58 @@
       "group": "Apple Mail"
     },
     {
+      "key": "enable_gmail_cli",
+      "type": "boolean",
+      "label": "启用本机官方 Gmail CLI 只读同步 (可选)",
+      "description": "开启后调用已授权的 `gmail readonly read` 子进程（带严格超时，零硬编码凭据）。",
+      "default": false,
+      "group": "官方邮箱 CLI"
+    },
+    {
+      "key": "gmail_cli_path",
+      "type": "string",
+      "label": "Gmail CLI 可执行文件路径（可选）",
+      "description": "留空则自动从 PATH 查找 `gmail`；若本机位于专用 shim 目录（不在系统 PATH），可填写绝对路径。",
+      "default": "",
+      "group": "官方邮箱 CLI"
+    },
+    {
+      "key": "gmail_query",
+      "type": "string",
+      "label": "Gmail 只读筛选表达式",
+      "description": "传递给 `gmail readonly read` 的搜索条件，默认同步最近 14 天非垃圾邮件。",
+      "default": "newer_than:14d -in:trash -in:spam",
+      "group": "官方邮箱 CLI"
+    },
+    {
+      "key": "enable_lark_mail_cli",
+      "type": "boolean",
+      "label": "启用本机官方飞书邮箱 CLI 只读同步 (可选)",
+      "description": "开启后调用已授权的 `lark-cli mail +triage` / `+messages --html=false`（需先执行 `lark-cli auth login --domain mail`）。",
+      "default": false,
+      "group": "官方邮箱 CLI"
+    },
+    {
+      "key": "lark_mailbox",
+      "type": "string",
+      "label": "飞书邮箱标识",
+      "description": "默认为 me（当前登录用户邮箱）。",
+      "default": "me",
+      "group": "官方邮箱 CLI"
+    },
+    {
+      "key": "days_back",
+      "type": "string",
+      "label": "CLI 回溯天数",
+      "description": "官方邮箱 CLI 默认回溯窗口（1-90 天）。",
+      "default": "14",
+      "group": "性能控制"
+    },
+    {
       "key": "max_messages",
       "type": "string",
       "label": "单次最大同步邮件数",
-      "description": "默认按最近时间同步最多 200 封邮件。",
+      "description": "默认按最近时间同步最多 200 封邮件（上限 500）。",
       "default": "200",
       "group": "性能控制"
     }
@@ -55,8 +121,8 @@
   "actions": [
     {
       "id": "sync",
-      "label": "立即同步本地邮件",
-      "description": "解析 .eml/.mbox（及可选 Apple Mail）并以严格 local_only 写入 Raw Memory。",
+      "label": "立即同步邮件",
+      "description": "解析本地 .eml/.mbox、可选 Apple Mail 与官方邮箱 CLI，并以严格 local_only 写入 Raw Memory。",
       "command": [
         "python3",
         "{plugin_dir}/scripts/sync.py"
