@@ -5,8 +5,8 @@ These are optional, inert data files for a matching Read for Agent build. Each p
 | Profile | Tested markup | Limits |
 | --- | --- | --- |
 | public-timeline | X cards with an owned timestamp link, a post body, an author, and replaceable like and bookmark buttons | A loading interstitial cannot supply posts. An action menu outside its original card cannot confirm a reaction. |
-| note-stream | Xiaohongshu note cards with a cover link, note detail pages with one detail container, SVG heart and bookmark switches, including namespaced references | Only a unique card or an unambiguous open detail page can supply identity. Comments, dialog surfaces, and unavailable photo text are excluded. |
-| forum-stream | Reddit post slots, canonical post links, accessible upvote and save buttons inside an open shadow root | Votes and likes are distinct. Controls within closed roots and detached menus may be missed. |
+| note-stream | Xiaohongshu cards with cover links, alternate heart symbols and same-origin SVG bookmarks in the detail view | Detail routes exclude covered feed cards. The byline skips hidden headers and comments. Photo text is unavailable. |
+| forum-stream | Reddit post slots, canonical links, accessible upvote buttons and save buttons or menu items inside an open shadow root | A menu that disappears before a visible change leaves the save unconfirmed. Closed roots and detached menus are excluded. An absent byline stays empty. |
 
 Only foreground observations on approved HTTPS paths qualify. Site bookmarks are distinct from native browser favorites. A direct interaction can establish which item was clicked even if its measured visibility is zero. Page transitions, rollbacks and unconfirmed outcomes remain distinct in the matching local Hub. Private routes, incognito windows and blocked domains stay excluded. Disabling feed capture pauses observation for these sites. The independent generic experiment stays off by default.
 

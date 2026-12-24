@@ -28,7 +28,15 @@
     const controls = card.attachShadow({ mode: 'open' });
     controls.innerHTML = '<slot name="title"></slot><slot name="authorName"></slot>' +
       '<button data-action="primary" aria-label="Upvote" aria-pressed="false">Vote</button>' +
-      '<button data-action="save" aria-label="Save" aria-pressed="false">Save</button>';
+      (i === 0 ? '<div role="menuitem" tabindex="0" data-action="save"><span>Save</span></div>'
+        : '<button data-action="save" aria-label="Save" aria-pressed="false">Save</button>');
+    const entry = controls.querySelector('[role="menuitem"]');
+    if (entry) {
+      for (let j = 0; j < 36; j++) entry.prepend(document.createComment('render'));
+      entry.onclick = () => {
+        entry.firstElementChild.textContent = entry.textContent === 'Save' ? 'Unsave' : 'Save';
+      };
+    }
     for (const button of controls.querySelectorAll('button')) {
       button.onclick = () => button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
     }

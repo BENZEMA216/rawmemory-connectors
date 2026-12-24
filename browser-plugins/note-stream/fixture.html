@@ -23,6 +23,7 @@
 </script>
 <svg class="library" xmlns="http://www.w3.org/2000/svg">
   <symbol id="like" viewBox="0 0 28 28"><circle cx="14" cy="14" r="12" fill="gray"/></symbol>
+  <symbol id="like_b" viewBox="0 0 28 28"><circle cx="14" cy="14" r="11" fill="gray"/></symbol>
   <symbol id="liked" viewBox="0 0 28 28"><circle cx="14" cy="14" r="12" fill="red"/></symbol>
   <symbol id="collect" viewBox="0 0 28 28"><rect width="28" height="28" fill="gray"/></symbol>
   <symbol id="collected" viewBox="0 0 28 28"><rect width="28" height="28" fill="gold"/></symbol>
@@ -32,27 +33,30 @@
   const { cards } = JSON.parse(document.getElementById('fixture').textContent);
   const detail = cards.some(([path]) => location.pathname === path);
   function add([path, text, author], i) {
-    if (detail && location.pathname !== path) return;
+    const overlay = detail && location.pathname === path;
+    const off = i === 1 ? '#like' : '#like_b';
+    const sprite = overlay ? location.origin + '/icons.svg' : '';
     const card = document.createElement('section');
     card.id = 'card-' + i;
-    card.className = detail ? 'note-container' : 'note-item';
+    card.className = overlay ? 'note-container' : 'note-item';
     const href = path + '?source=PRIVATE#extra';
-    card.innerHTML = (detail
-      ? '<div class="desc">' + text + '<span hidden>PRIVATE</span></div>'
+    card.innerHTML = (overlay
+      ? '<div class="author" hidden>PRIVATE</div><div class="desc">' + text + '<span hidden>PRIVATE</span></div>'
       : '<a class="cover" href="' + href + '">Cover</a>' +
         '<a class="title" href="' + href + '">' + text + '<span hidden>PRIVATE</span></a>') +
       '<div class="author"><a href="/sample">' + author + '</a></div>' +
-      '<span class="like-wrapper" data-action="primary"><svg><use href="#like"></use></svg></span>' +
-      '<span class="collect-wrapper" data-action="save"><svg><use xlink:href="#collect"></use></svg></span>';
+      '<span class="like-wrapper" data-action="primary"><svg><use href="' + off + '"></use></svg></span>' +
+      '<span class="collect-wrapper" data-action="save"><svg><use xlink:href="' + sprite + '#collect"></use></svg></span>';
     document.querySelector('main').appendChild(card);
     card.querySelector('.like-wrapper').onclick = function () {
       const icon = this.querySelector('use');
-      icon.setAttribute('href', icon.getAttribute('href') === '#like' ? '#liked' : '#like');
+      icon.setAttribute('href', icon.getAttribute('href') === off ? '#liked' : off);
     };
     card.querySelector('.collect-wrapper').onclick = function () {
       const icon = this.querySelector('use');
       const ns = 'http://www.w3.org/1999/xlink';
-      icon.setAttributeNS(ns, 'xlink:href', icon.getAttributeNS(ns, 'href') === '#collect' ? '#collected' : '#collect');
+      const on = icon.getAttributeNS(ns, 'href') === sprite + '#collected';
+      icon.setAttributeNS(ns, 'xlink:href', sprite + (on ? '#collect' : '#collected'));
     };
   }
   cards.forEach(add);

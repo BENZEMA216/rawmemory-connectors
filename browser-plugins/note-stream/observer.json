@@ -13,7 +13,7 @@
   "permalink": "/explore/:hex24",
   "controls": {},
   "icons": {
-    "like": [".like-wrapper", "like", "liked"],
+    "like": [".like-wrapper", ["like", "like_b"], "liked"],
     "save": [".collect-wrapper", "collect", "collected"]
   },
   "semantic": ["like", "save"]
