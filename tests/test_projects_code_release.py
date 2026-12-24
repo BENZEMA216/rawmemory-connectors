@@ -455,7 +455,7 @@ class TestProjectsCodeReleaseConnectors(unittest.TestCase):
         self.assertLess(vc_evs[2]["valid_until"], fixed_now)
         self.assertGreater(vc_evs[3]["valid_until"], fixed_now)
 
-        # 2. Real `asc status --include app,appstore,builds,testflight,submission,review --output json` parser
+        # 2. Compatibility with the older sectioned dashboard.
         asc_sectioned = {
             "app": {"id": "670001", "name": "Mobile", "bundleId": "com.example.mobile"},
             "appstore": {
@@ -469,10 +469,12 @@ class TestProjectsCodeReleaseConnectors(unittest.TestCase):
         parsed_asc = self.releases.parse_asc_status_payload(asc_sectioned)
         asc_evs = self.releases.build_appstore_events(rt, parsed_asc, project_map=pmap, now_override=fixed_now)
         states_found = {(e["context"]["channel"], e["context"]["raw_state"], e["context"]["work_lifecycle"]) for e in asc_evs}
-        self.assertIn(("app_store", "READY_FOR_SALE", "released"), states_found)
+        # The version is eligible to distribute. Regional availability is a separate check.
+        self.assertIn(("app_store", "READY_FOR_SALE", "in_progress"), states_found)
+        self.assertFalse(any(e["context"]["availability_verified"] for e in asc_evs))
         self.assertIn(("app_store", "WAITING_FOR_REVIEW", "submitted_review"), states_found)
         self.assertIn(("testflight", "PROCESSING_EXCEPTION", "blocked"), states_found)
-        self.assertIn(("testflight", "READY_FOR_BETA_TESTING", "submitted_review"), states_found)
+        self.assertIn(("testflight", "READY_FOR_BETA_TESTING", "in_progress"), states_found)
 
         # 3. `vercel ls` passes `--non-interactive` and explicit project
         with mock.patch.object(self.releases.shutil, "which", return_value="vercel"), \

@@ -11,8 +11,8 @@ v2 Context Contract (`consumption_mode: hybrid`, `default_ttl_hours: 336`):
     local manifest files. Missing or unauthenticated optional CLIs degrade cleanly
     without blocking other enabled release sources.
   - Clearly distinguishes `in_progress`, `blocked` (failed/rejected), `submitted_review`
-    (TestFlight / App Store review / prerelease), `deployed` (preview/staging/prod deploy),
-    and `released` (production live / App Store Ready for Sale).
+    (TestFlight / App Store review / prerelease), `deployed_preview` (preview only),
+    `deployed` (target unknown) and `released` (verified production target).
 """
 
 from __future__ import annotations
@@ -39,30 +39,22 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-releases"
 SOURCE_NS = "dev.releases"
 DEFAULT_PRIVACY = "local_only"
+# Include both attribution and mapping in the update fingerprint. Older
+# syncs labeled status reports as owner events, even with identical text.
+_REPORTER = "automation"
 TTL_24H_MS = 24 * 3600 * 1000
 TTL_72H_MS = 72 * 3600 * 1000
 TTL_14D_MS = 336 * 3600 * 1000
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_KEY_RE = re.compile(r"\b([A-Z]{2,8}-\d{1,6})\b")
 
-_ASC_LIVE_STATES = frozenset({"READY_FOR_SALE", "READY_FOR_DISTRIBUTION"})
+_ASC_READY_STATES = frozenset({"READY_FOR_SALE", "READY_FOR_DISTRIBUTION"})
 _ASC_REVIEW_STATES = frozenset(
     {
         "WAITING_FOR_REVIEW",
         "IN_REVIEW",
-        "READY_FOR_REVIEW",
-        "ACCEPTED",
-        "PENDING_APPLE_RELEASE",
-        "PENDING_DEVELOPER_RELEASE",
-        "PROCESSING",
-        "PROCESSING_FOR_DISTRIBUTION",
-        "WAITING_FOR_EXPORT_COMPLIANCE",
         "WAITING_FOR_BETA_REVIEW",
         "IN_BETA_REVIEW",
-        "BETA_APPROVED",
-        "READY_FOR_BETA_SUBMISSION",
-        "READY_FOR_BETA_TESTING",
-        "IN_BETA_TESTING",
     }
 )
 _ASC_BLOCKED_STATES = frozenset(
@@ -79,7 +71,7 @@ _ASC_BLOCKED_STATES = frozenset(
         "MISSING_EXPORT_COMPLIANCE",
     }
 )
-_ASC_CLOSED_STATES = frozenset({"REMOVED_FROM_SALE", "DEVELOPER_REMOVED_FROM_SALE", "EXPIRED", "REPLACED_WITH_NEW_VERSION"})
+_ASC_CLOSED_STATES = frozenset({"REMOVED_FROM_SALE", "DEVELOPER_REMOVED_FROM_SALE", "EXPIRED", "COMPLETED", "REPLACED_WITH_NEW_VERSION"})
 
 
 def parse_project_map(raw: Any) -> Dict[str, str]:
@@ -217,6 +209,7 @@ def build_github_deployment_events(
 
         out.append(
             rt.make_event(
+                actor=_REPORTER,
                 kind="deployment",
                 t_start=t_start,
                 source_id=sid,
@@ -243,6 +236,8 @@ def build_github_deployment_events(
                 anchors=anchors,
                 locator=env_url or None,
                 content_hash_extra={
+                    "actor": _REPORTER,
+                    "project_hint": proj_hint,
                     "env": env,
                     "raw_state": raw_state,
                     "state": state,
@@ -340,6 +335,7 @@ def build_vercel_deployment_events(
 
         out.append(
             rt.make_event(
+                actor=_REPORTER,
                 kind="deployment",
                 t_start=t_start,
                 source_id=sid,
@@ -367,6 +363,8 @@ def build_vercel_deployment_events(
                 anchors=anchors,
                 locator=url or None,
                 content_hash_extra={
+                    "actor": _REPORTER,
+                    "project_hint": proj_hint,
                     "target": target,
                     "raw_state": raw_state,
                     "state": state,
@@ -401,29 +399,37 @@ def build_appstore_events(
         build_num = str(it.get("build") or it.get("buildNumber") or "").strip()
         channel = str(it.get("channel") or "app_store").strip().lower()
         raw_state = str(it.get("state") or it.get("appStoreState") or it.get("processingState") or "").strip().upper()
-        if not (app_name or bundle_id or app_id) or not (version or build_num):
+        facet = str(it.get("facet") or ("upload" if channel == "testflight" else "version"))
+        record_id = str(it.get("upstream_id") or "").strip()
+        independent = facet in {"internal", "external", "review", "beta_review", "submission"}
+        if not (app_name or bundle_id or app_id) or not (version or build_num or record_id):
             continue
 
         key_app = bundle_id or app_id or app_name.lower()
         ver_key = f"{version}({build_num})" if (version and build_num and channel == "testflight") else (version or build_num)
+        if independent or not ver_key:
+            ver_key = f"{facet}:{sha256_text(record_id or ver_key)[:24]}"
         sid = f"release:asc:{key_app}:{platform.lower()}:{channel}:{ver_key}"
         t_start = (
             parse_iso_to_ms(it.get("updated_at") or it.get("updatedAt") or it.get("created_at") or it.get("createdDate"), 0)
             or rt.first_seen_ms(sid, now)
         )
 
-        if raw_state in _ASC_LIVE_STATES:
-            state = "released"
-            work_lifecycle = "released"
-            valid_until = min(t_start, now - 1000)
-            signal_hint = "high"
+        expired = it.get("expired") is True
+        if expired:
+            state, work_lifecycle = "expired", "closed"
+            valid_until, signal_hint = min(t_start, now - 1000), "low"
+        elif raw_state in _ASC_READY_STATES:
+            # The dashboard has no region-level availability receipt.
+            state, work_lifecycle = "ready_for_distribution", "in_progress"
+            valid_until, signal_hint = max(t_start, now) + TTL_14D_MS, "normal"
         elif raw_state in _ASC_BLOCKED_STATES:
             state = "rejected"
             work_lifecycle = "blocked"
             valid_until = t_start + TTL_72H_MS
             signal_hint = "high"
         elif raw_state in _ASC_REVIEW_STATES:
-            state = "waiting_for_review" if "WAITING" in raw_state else ("in_review" if "REVIEW" in raw_state else "submitted_review")
+            state = "waiting_for_review" if "WAITING" in raw_state else "in_review"
             work_lifecycle = "submitted_review"
             valid_until = max(t_start, now) + TTL_14D_MS
             signal_hint = "high"
@@ -441,10 +447,12 @@ def build_appstore_events(
         proj_hint = _resolve_project_hint(pmap, bundle_id, app_name, app_id)
         notes_text = str(it.get("release_notes") or it.get("whatsNew") or "").strip()
         repo = str(it.get("repo") or "").strip()
-        title = f"App Store [{app_name or bundle_id}] v{version or build_num} ({raw_state or state})"
+        display = f"v{version}" if version else (f"build {build_num}" if build_num else facet)
+        title = f"App Store [{app_name or bundle_id or app_id}] {display} ({state if expired else raw_state or state})"
         bits = [
             f"provider=app_store_connect",
             f"channel={channel}",
+            f"facet={facet}",
             f"platform={platform}",
             f"version={version or '-'}",
             f"build={build_num or '-'}",
@@ -456,7 +464,7 @@ def build_appstore_events(
         text = f"[Store Release · {app_name or bundle_id}] {' · '.join(bits)}" + (f"\n\n{notes_text}" if notes_text else "")
 
         anchors = [
-            f"release:{(proj_hint or key_app).lower()}@{version or build_num}",
+            *([f"release:{(proj_hint or key_app).lower()}@{version}"] if version else []),
             *_extract_issue_anchors(notes_text),
         ]
         if bundle_id:
@@ -466,6 +474,7 @@ def build_appstore_events(
 
         out.append(
             rt.make_event(
+                actor=_REPORTER,
                 kind="release",
                 t_start=t_start,
                 source_id=sid,
@@ -479,6 +488,12 @@ def build_appstore_events(
                 context={
                     "provider": "app_store_connect",
                     "channel": channel,
+                    "facet": facet,
+                    "upstream_id": record_id,
+                    "build_id": str(it.get("build_id") or "").strip(),
+                    "expired": expired,
+                    "distribution_ready": raw_state in _ASC_READY_STATES and not expired,
+                    "availability_verified": False,
                     "app_name": app_name,
                     "app_id": app_id,
                     "bundle_id": bundle_id,
@@ -495,12 +510,18 @@ def build_appstore_events(
                 anchors=anchors,
                 locator=str(it.get("url") or "").strip() or None,
                 content_hash_extra={
+                    "actor": _REPORTER,
+                    "project_hint": proj_hint,
                     "raw_state": raw_state,
                     "state": state,
                     "work_lifecycle": work_lifecycle,
                     "build": build_num,
                     "version": version,
                     "channel": channel,
+                    "facet": facet,
+                    "upstream_id": record_id,
+                    "build_id": str(it.get("build_id") or "").strip(),
+                    "expired": expired,
                 },
             )
         )
@@ -585,6 +606,7 @@ def build_manifest_release_events(
 
         out.append(
             rt.make_event(
+                actor=_REPORTER,
                 kind="release",
                 t_start=t_start,
                 source_id=sid,
@@ -612,6 +634,8 @@ def build_manifest_release_events(
                 anchors=anchors,
                 locator=url or None,
                 content_hash_extra={
+                    "actor": _REPORTER,
+                    "project_hint": proj_hint,
                     "version": version,
                     "raw_status": raw_status,
                     "state": state,
@@ -810,12 +834,13 @@ def parse_asc_status_payload(
             )
 
     app_sec = payload.get("app") if isinstance(payload.get("app"), dict) else {}
-    app_id = str(app_sec.get("id") or payload.get("appId") or fallback_app_id or "").strip()
-    app_name = str(app_sec.get("name") or payload.get("appName") or fallback_app_name or "").strip()
+    app_id = str(app_sec.get("id") or payload.get("appId") or payload.get("id") or fallback_app_id or "").strip()
+    app_name = str(app_sec.get("name") or payload.get("appName") or payload.get("name") or fallback_app_name or "").strip()
     bundle_id = str(
         app_sec.get("bundleId") or app_sec.get("bundle_id") or payload.get("bundleId") or fallback_bundle_id or ""
     ).strip()
-    default_platform = str(payload.get("platform") or app_sec.get("platform") or "IOS").strip().upper()
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    default_platform = str(payload.get("platform") or summary.get("platform") or app_sec.get("platform") or "IOS").strip().upper()
 
     results: List[Dict[str, Any]] = []
     seen_keys = set()
@@ -826,9 +851,12 @@ def parse_asc_status_payload(
         st = str(item.get("state") or "").strip().upper()
         ch = str(item.get("channel") or "app_store").strip().lower()
         plat = str(item.get("platform") or default_platform).strip().upper()
-        if not (ver or bld) or not st:
+        facet = str(item.get("facet") or ("upload" if ch == "testflight" else "version"))
+        upstream = str(item.get("upstream_id") or "").strip()
+        if not (ver or bld or upstream) or not st:
             return
-        dedup = (app_id or bundle_id or app_name, ch, plat, ver, bld, st)
+        identity = (upstream,) if facet in {"internal", "external", "beta_review", "review", "submission"} and upstream else (ver, bld)
+        dedup = (app_id or bundle_id or app_name, ch, plat, facet, identity, st)
         if dedup in seen_keys:
             return
         seen_keys.add(dedup)
@@ -838,6 +866,10 @@ def parse_asc_status_payload(
                 "app_name": app_name,
                 "bundle_id": bundle_id,
                 "channel": ch,
+                "facet": facet,
+                "upstream_id": upstream,
+                "build_id": str(item.get("build_id") or "").strip(),
+                "expired": item.get("expired") is True,
                 "platform": plat,
                 "version": ver,
                 "build": bld,
@@ -863,7 +895,7 @@ def parse_asc_status_payload(
         appstore_candidates.extend(_as_dict_list(appstore_sec))
 
     # Also support flat `versions` / `appStoreVersions`
-    for flat_key in ("versions", "appStoreVersions"):
+    for flat_key in ("versions", "appStoreVersions", "liveVersion", "nextVersion"):
         appstore_candidates.extend(_as_dict_list(payload.get(flat_key)))
 
     for v in appstore_candidates:
@@ -871,6 +903,7 @@ def parse_asc_status_payload(
         _emit(
             {
                 "channel": "app_store",
+                "upstream_id": v.get("versionId") or v.get("id"),
                 "platform": attrs.get("platform") or v.get("platform") or default_platform,
                 "version": attrs.get("versionString") or attrs.get("version") or v.get("versionString") or v.get("version") or "",
                 "build": attrs.get("buildNumber") or attrs.get("build") or "",
@@ -880,7 +913,7 @@ def parse_asc_status_payload(
         )
 
     # 2. `submission` / `review` sections
-    for sec_key in ("submission", "review"):
+    for sec_key in ("submission", "review", "reviewSubmission"):
         sec = payload.get(sec_key)
         sub_candidates: List[Dict[str, Any]] = []
         if isinstance(sec, dict):
@@ -899,15 +932,53 @@ def parse_asc_status_payload(
                 {
                     "channel": "app_store",
                     "platform": attrs.get("platform") or default_platform,
-                    "version": attrs.get("versionString") or attrs.get("version") or (appstore_candidates[0].get("versionString") if appstore_candidates else "") or "",
+                    "facet": "submission" if sec_key == "submission" else "review",
+                    "upstream_id": sub.get("latestSubmissionId") or sub.get("id") or attrs.get("submissionId"),
+                    "version": attrs.get("versionString") or attrs.get("version") or "",
                     "build": attrs.get("buildNumber") or "",
                     "state": attrs.get("state") or attrs.get("submissionState") or attrs.get("reviewState") or "",
                     "updated_at": attrs.get("submittedDate") or attrs.get("updatedAt") or attrs.get("createdDate"),
                 }
             )
 
+    # Current status dashboards can describe three different builds.
+    # Never inherit a version from a neighboring section or a different ID.
+    builds = payload.get("builds")
+    latest = builds.get("latest") if isinstance(builds, dict) else None
+    latest = latest if isinstance(latest, dict) else {}
+    flight = payload.get("testflight")
+    if isinstance(flight, dict):
+        latest_id = str(latest.get("id") or "").strip()
+        distributed_id = str(flight.get("latestDistributedBuildId") or "").strip()
+        for facet, target, field in (
+            ("internal", latest_id, "internalBuildState"),
+            ("external", distributed_id, "externalBuildState"),
+        ):
+            if not target or not flight.get(field):
+                continue
+            owner = latest if target == latest_id else {}
+            _emit({
+                "channel": "testflight", "facet": facet, "upstream_id": target, "build_id": target,
+                "platform": owner.get("platform"), "version": owner.get("version"),
+                "build": owner.get("buildNumber"), "state": flight[field],
+                "expired": owner.get("expired") is True,
+            })
+        submission = flight.get("betaReviewSubmission")
+        if isinstance(submission, dict) and submission.get("id"):
+            review_build = submission.get("build")
+            review_build = review_build if isinstance(review_build, dict) else {}
+            build_id = str(review_build.get("id") or "").strip()
+            _emit({
+                "channel": "testflight", "facet": "beta_review", "upstream_id": submission["id"],
+                "build_id": build_id, "platform": review_build.get("platform"),
+                "version": review_build.get("version"), "build": review_build.get("buildNumber"),
+                "state": submission.get("state") or flight.get("betaReviewState"),
+                "updated_at": submission.get("submittedDate"),
+                "expired": bool(build_id and build_id == latest_id and latest.get("expired") is True),
+            })
+
     # 3. `builds` & `testflight` sections
-    tf_candidates: List[Dict[str, Any]] = []
+    tf_candidates: List[Dict[str, Any]] = _as_dict_list(payload.get("latestBuild"))
     for sec_key in ("builds", "testflight", "testflightBuilds"):
         sec = payload.get(sec_key)
         if isinstance(sec, dict):
@@ -935,6 +1006,9 @@ def parse_asc_status_payload(
         _emit(
             {
                 "channel": "testflight",
+                "upstream_id": b.get("id"),
+                "build_id": b.get("id"),
+                "expired": attrs.get("expired") is True,
                 "platform": attrs.get("platform") or default_platform,
                 "version": attrs.get("version") or attrs.get("appVersion") or "",
                 "build": attrs.get("buildNumber") or attrs.get("build") or "",
