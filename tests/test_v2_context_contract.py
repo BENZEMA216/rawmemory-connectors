@@ -372,7 +372,7 @@ class TestFlagshipConnectorsV2(unittest.TestCase):
             "pushed_at": "2026-06-10T08:00:00Z",
         }
         ev_star = self.github.build_star_events(rt, [star], now_override=fixed_now)[0]
-        self.assertEqual(ev_star["signal_hint"], "normal")
+        self.assertEqual(ev_star["signal_hint"], "low")
         self.assertEqual(ev_star["project_hint"], "example-org/tool")
 
     def test_apple_calendar_v2_manifest_valid_until_and_updates(self) -> None:

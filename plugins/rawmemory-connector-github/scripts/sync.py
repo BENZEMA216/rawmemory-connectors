@@ -11,7 +11,7 @@ Upgraded for v2 Context Contract (`consumption_mode: hybrid`, `default_ttl_hours
       * Recent Commits (durable history, never consumes live_state slots)
       * Workflow / CI Runs (in_progress -> tested / blocked / canceled)
       * GitHub Releases (draft / prerelease -> released)
-      * Starred Repos (intentional bookmark history)
+      * Starred Repos (low-signal passive bookmark history)
   - Emits normalized cross-source anchors (`repo:<owner/repo>`, `issue:<KEY-NUM>`,
     `branch:<repo>@<branch>`, `commit:<sha>`, `release:<repo>@<tag>`).
 """
@@ -530,18 +530,18 @@ def build_workflow_run_events(
             state = "in_progress"
             work_lifecycle = "in_progress"
             valid_until = max(t_start, now) + TTL_24H_MS
-            signal_hint = "normal"
+            signal_hint = "low" if is_automated else "normal"
         elif conclusion == "success":
             state = "passed"
             work_lifecycle = "tested"
             valid_until = min(t_start, now - 1000)
-            signal_hint = "normal"
+            signal_hint = "low" if is_automated else "normal"
         elif conclusion in {"failure", "timed_out", "startup_failure", "action_required"}:
             state = "failed"
             work_lifecycle = "blocked"
             # Point-in-time completed failures expire naturally 72h after the run, never renewing forever.
             valid_until = t_start + TTL_72H_MS
-            signal_hint = "high"
+            signal_hint = "low" if is_automated else "high"
         else:
             state = "cancelled" if conclusion == "cancelled" else (conclusion or "skipped")
             work_lifecycle = "canceled"
@@ -608,6 +608,8 @@ def build_workflow_run_events(
                     "work_lifecycle": work_lifecycle,
                     "head_sha": short_sha,
                     "head_branch": branch,
+                    "is_automated": is_automated,
+                    "signal_hint": signal_hint,
                 },
             )
         )
@@ -757,7 +759,7 @@ def build_star_events(
                 text=text,
                 project=full_name,
                 project_hint=full_name,
-                signal_hint="normal",
+                signal_hint="low",
                 tags=tags,
                 context={
                     "repo": full_name,
@@ -767,7 +769,7 @@ def build_star_events(
                 },
                 anchors=_repo_anchors(full_name),
                 locator=url,
-                content_hash_extra={"language": lang, "topics": topics},
+                content_hash_extra={"language": lang, "topics": topics, "signal_hint": "low"},
             )
         )
     return out

@@ -8,7 +8,7 @@ Works BOTH:
 Usage:
   python3 scripts/verify_and_pack.py sync-sdk
   python3 scripts/verify_and_pack.py verify [--plugin <id>]
-  python3 scripts/verify_and_pack.py pack [--version 0.2.0] [--repo https://github.com/BENZEMA216/rawmemory-connectors]
+  python3 scripts/verify_and_pack.py pack [--version 0.3.0] [--repo https://github.com/BENZEMA216/rawmemory-connectors]
 """
 
 from __future__ import annotations
@@ -496,24 +496,51 @@ def release_files(pdir: Path, version: str, fixtures: List[str]) -> List[Path]:
     return paths
 
 
+def validate_release_set(
+    release: Dict[str, Any],
+    *,
+    version_override: Optional[str] = None,
+    index: Optional[Dict[str, Path]] = None,
+) -> Tuple[str, Dict[Path, List[Path]]]:
+    """Validate release-set.json: exact version parity, schema v2, and unique source_namespace."""
+    version = version_override or release.get("version")
+    if version != release.get("version") or not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Version must match release-set.json")
+    plugins_map = release.get("plugins")
+    if not isinstance(plugins_map, dict) or not plugins_map:
+        raise ValueError("No release plugins selected")
+    plugin_index = index if index is not None else {path.name: path for path in discover_plugins()}
+    members: Dict[Path, List[Path]] = {}
+    seen_namespaces: Dict[str, str] = {}
+    for pid, fixtures in sorted(plugins_map.items()):
+        if pid not in plugin_index or plugin_index[pid].is_symlink():
+            raise ValueError(f"Unknown release plugin: {pid}")
+        pdir = plugin_index[pid]
+        manifest = json.loads((pdir / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("schema_version") != 2:
+            raise ValueError(f"Release plugin {pid} must declare schema_version=2")
+        ns = str(manifest.get("source_namespace") or "").strip()
+        if not ns:
+            raise ValueError(f"Release plugin {pid} is missing source_namespace")
+        if ns in seen_namespaces:
+            raise ValueError(
+                f"Duplicate source_namespace '{ns}' in release set: {seen_namespaces[ns]} and {pid}"
+            )
+        seen_namespaces[ns] = pid
+        members[pdir] = release_files(pdir, version, fixtures)
+    return version, members
+
+
 def cmd_pack(version_override: Optional[str], repo_url: str) -> int:
     release = json.loads((REPO_ROOT / "release-set.json").read_text(encoding="utf-8"))
-    version = version_override or release["version"]
-    if version != release["version"] or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("Version must match release-set.json")
-    index = {path.name: path for path in discover_plugins()}
-    members = {}
-    for pid, fixtures in sorted(release["plugins"].items()):
-        if pid not in index or index[pid].is_symlink():
-            raise ValueError(f"Unknown release plugin: {pid}")
-        members[index[pid]] = release_files(index[pid], version, fixtures)
-    if not members:
-        raise ValueError("No release plugins selected")
+    _version, members = validate_release_set(release, version_override=version_override)
     if cmd_verify(None) != 0:
         print("Aborting pack: conformance verification failed.", file=sys.stderr)
         return 1
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)
+    for stale in DIST_DIR.glob("*.rmplugin"):
+        stale.unlink()
     sha_lines: List[str] = []
     registry_entries: List[Dict[str, Any]] = []
 

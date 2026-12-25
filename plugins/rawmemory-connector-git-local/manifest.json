@@ -2,7 +2,7 @@
   "schema_version": 2,
   "id": "rawmemory-connector-git-local",
   "name": "本地 Git 仓库与工作树连接器",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-git-local",

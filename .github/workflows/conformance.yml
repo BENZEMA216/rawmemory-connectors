@@ -16,7 +16,7 @@ jobs:
             python-version: "3.10"
           - os: ubuntu-latest
             python-version: "3.12"
-          - os: macos-latest
+          - os: macos-15
             python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
@@ -41,4 +41,4 @@ jobs:
           python3 scripts/verify_and_pack.py pack
           (cd dist && sha256sum -c "$RUNNER_TEMP/first-build.sha256")
           cmp "$RUNNER_TEMP/first-build.sha256" dist/SHA256SUMS
-          test "$(find dist -name '*.rmplugin' | wc -l)" -eq 3
+          test "$(find dist -name '*.rmplugin' | wc -l)" -eq 13
