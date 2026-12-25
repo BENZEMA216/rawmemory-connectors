@@ -167,7 +167,18 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.sdk._loopback_endpoint(url)
         selected = json.loads((ROOT / "release-set.json").read_text())
-        self.assertEqual(len(selected["plugins"]), 3)
+        self.assertEqual(selected["version"], "0.3.0")
+        self.assertEqual(len(selected["plugins"]), 13)
+        self.assertIn("rawmemory-connector-lark-im", selected["plugins"])
+        self.assertNotIn("rawmemory-connector-lark", selected["plugins"])
+        version, members = self.verifier.validate_release_set(selected)
+        self.assertEqual(version, "0.3.0")
+        self.assertEqual(len(members), 13)
+        namespaces = [
+            json.loads((directory / "manifest.json").read_text(encoding="utf-8"))["source_namespace"]
+            for directory in members
+        ]
+        self.assertEqual(len(namespaces), len(set(namespaces)))
         for plugin, fixtures in selected["plugins"].items():
             directory = ROOT / "plugins" / plugin
             paths = self.verifier.release_files(directory, selected["version"], fixtures)
@@ -176,3 +187,40 @@ class DeliveryTests(unittest.TestCase):
                 self.verifier.release_files(directory, "0.0.1", fixtures)
             with self.assertRaises(ValueError):
                 self.verifier.release_files(directory, selected["version"], ["fixtures/../config.json"])
+        # Reject shipping legacy v1 rawmemory-connector-lark or duplicate source_namespace in release-set.json
+        with self.assertRaises(ValueError):
+            self.verifier.validate_release_set(
+                {
+                    "version": selected["version"],
+                    "plugins": {
+                        "rawmemory-connector-lark-im": ["fixtures/lark_im_sample.json"],
+                        "rawmemory-connector-lark": ["fixtures/lark_sample.json"],
+                    },
+                }
+            )
+        # Reject duplicate source_namespace even if two v2 plugins claim the same namespace
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td).resolve()
+            for name in ("plugin-a", "plugin-b"):
+                pdir = fake_root / name
+                (pdir / "scripts").mkdir(parents=True)
+                (pdir / "fixtures").mkdir(parents=True)
+                (pdir / "README.md").write_text("# Fake\n", encoding="utf-8")
+                (pdir / "scripts/sync.py").write_text("pass\n", encoding="utf-8")
+                (pdir / "scripts/rm_plugin_sdk.py").write_text("pass\n", encoding="utf-8")
+                (pdir / "fixtures/sample.json").write_text("{}\n", encoding="utf-8")
+                (pdir / "manifest.json").write_text(
+                    json.dumps({"id": name, "version": "0.3.0", "schema_version": 2, "source_namespace": "im.lark"}),
+                    encoding="utf-8",
+                )
+            with self.assertRaisesRegex(ValueError, "Duplicate source_namespace 'im.lark'"):
+                self.verifier.validate_release_set(
+                    {
+                        "version": "0.3.0",
+                        "plugins": {
+                            "plugin-a": ["fixtures/sample.json"],
+                            "plugin-b": ["fixtures/sample.json"],
+                        },
+                    },
+                    index={"plugin-a": fake_root / "plugin-a", "plugin-b": fake_root / "plugin-b"},
+                )

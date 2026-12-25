@@ -1,15 +1,52 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
+  "excluded_legacy": {
+    "rawmemory-connector-lark": "Deprecated v0.1.1 schema_version=1 connector; collides on source_namespace 'im.lark' with v2 rawmemory-connector-lark-im (and split lark-calendar / lark-docs / lark-meetings)."
+  },
   "plugins": {
     "rawmemory-connector-apple-calendar": [
       "fixtures/sample.ics"
     ],
+    "rawmemory-connector-filesystem": [
+      "fixtures/acme-architecture-proposal-final.md",
+      "fixtures/acme-roadmap-draft.md",
+      "fixtures/quarterly-review-export.pdf",
+      "fixtures/vendor-download-datasheet.txt"
+    ],
+    "rawmemory-connector-git-local": [
+      "fixtures/git_local_sample.json"
+    ],
     "rawmemory-connector-github": [
       "fixtures/github_sample.json"
+    ],
+    "rawmemory-connector-lark-calendar": [
+      "fixtures/lark_calendar_sample.json"
+    ],
+    "rawmemory-connector-lark-docs": [
+      "fixtures/lark_docs_sample.json"
+    ],
+    "rawmemory-connector-lark-im": [
+      "fixtures/lark_im_sample.json"
+    ],
+    "rawmemory-connector-lark-meetings": [
+      "fixtures/lark_meetings_sample.json"
+    ],
+    "rawmemory-connector-linear": [
+      "fixtures/linear_sample.json"
+    ],
+    "rawmemory-connector-mail": [
+      "fixtures/commitment-thread.mbox",
+      "fixtures/rfc-notice.eml"
     ],
     "rawmemory-connector-obsidian": [
       "fixtures/architecture-rfc.md",
       "fixtures/conformance-checklist.md"
+    ],
+    "rawmemory-connector-releases": [
+      "fixtures/releases_sample.json"
+    ],
+    "rawmemory-connector-things": [
+      "fixtures/things_sample.json"
     ]
   }
 }
