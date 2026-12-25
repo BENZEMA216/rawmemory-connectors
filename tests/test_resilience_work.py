@@ -164,6 +164,42 @@ class TestConnectorLifecycleAndSignalRegressions(unittest.TestCase):
                 "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
                 "updated_at": "2026-06-15T10:20:00Z",
             },
+            {
+                "id": 104,
+                "name": "Nightly",
+                "display_title": "Scheduled nightly failure",
+                "status": "completed",
+                "conclusion": "failure",
+                "event": "schedule",
+                "actor": {"login": "alice", "type": "User"},
+                "head_branch": "main",
+                "head_sha": "dddddddddddddddddddddddddddddddddddddddd",
+                "updated_at": "2026-06-15T10:25:00Z",
+            },
+            {
+                "id": 105,
+                "name": "CI",
+                "display_title": "Owner PR failure",
+                "status": "completed",
+                "conclusion": "failure",
+                "event": "pull_request",
+                "actor": {"login": "alice", "type": "User"},
+                "head_branch": "feat/SYN-42",
+                "head_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "updated_at": "2026-06-15T10:30:00Z",
+            },
+            {
+                "id": 106,
+                "name": "CI",
+                "display_title": "Bot run in progress",
+                "status": "in_progress",
+                "conclusion": "",
+                "event": "pull_request",
+                "actor": {"login": "dependabot[bot]", "type": "Bot"},
+                "head_branch": "dependabot/pip",
+                "head_sha": "ffffffffffffffffffffffffffffffffffffffff",
+                "updated_at": "2026-06-15T10:35:00Z",
+            },
         ]
         events = self.gh.build_workflow_run_events(
             rt, runs, repo_override="example-org/core", now_override=fixed_now
@@ -173,16 +209,34 @@ class TestConnectorLifecycleAndSignalRegressions(unittest.TestCase):
         self.assertNotEqual(by_id[101]["actor"], "owner")
         self.assertNotEqual(by_id[101]["actor"], "alice")
         self.assertTrue(by_id[101]["context"]["is_automated"])
+        self.assertEqual(by_id[101]["signal_hint"], "low")
         self.assertEqual(by_id[101]["provenance"]["source_id"], "gh:workflow_run:example-org/core#101")
 
         self.assertEqual(by_id[102]["actor"], "dependabot[bot]")
         self.assertNotEqual(by_id[102]["actor"], "owner")
         self.assertTrue(by_id[102]["context"]["is_automated"])
+        self.assertEqual(by_id[102]["context"]["work_lifecycle"], "blocked")
+        self.assertEqual(by_id[102]["signal_hint"], "low")
 
         self.assertEqual(by_id[103]["actor"], "alice")
         self.assertFalse(by_id[103]["context"]["is_automated"])
+        self.assertEqual(by_id[103]["signal_hint"], "normal")
 
-    def test_github_intentional_star_is_not_low_signal(self) -> None:
+        self.assertEqual(by_id[104]["actor"], "github-actions[bot]")
+        self.assertTrue(by_id[104]["context"]["is_automated"])
+        self.assertEqual(by_id[104]["context"]["work_lifecycle"], "blocked")
+        self.assertEqual(by_id[104]["signal_hint"], "low")
+
+        self.assertEqual(by_id[105]["actor"], "alice")
+        self.assertFalse(by_id[105]["context"]["is_automated"])
+        self.assertEqual(by_id[105]["context"]["work_lifecycle"], "blocked")
+        self.assertEqual(by_id[105]["signal_hint"], "high")
+
+        self.assertEqual(by_id[106]["actor"], "dependabot[bot]")
+        self.assertTrue(by_id[106]["context"]["is_automated"])
+        self.assertEqual(by_id[106]["signal_hint"], "low")
+
+    def test_github_passive_star_is_low_signal(self) -> None:
         rt = self.gh.PluginRuntime(self.gh.PLUGIN_ID, self.gh.SOURCE_NS, self.gh.DEFAULT_PRIVACY)
         items = [
             {
@@ -198,8 +252,8 @@ class TestConnectorLifecycleAndSignalRegressions(unittest.TestCase):
         ]
         events = self.gh.build_star_events(rt, items, now_override=1781520000000)
         self.assertEqual(len(events), 1)
-        self.assertNotEqual(events[0]["signal_hint"], "low")
-        self.assertEqual(events[0]["signal_hint"], "normal")
+        self.assertEqual(events[0]["signal_hint"], "low")
+        self.assertEqual(events[0]["context"]["signal_hint"], "low")
         self.assertEqual(events[0]["provenance"]["source_id"], "gh:star:example-org/useful-tool")
 
     def test_unknown_deployment_environment_is_not_classified_as_production(self) -> None:

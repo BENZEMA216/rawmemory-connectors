@@ -174,8 +174,10 @@ class TestProjectsCodeReleaseConnectors(unittest.TestCase):
         ev_run_fail = self.gh.build_workflow_run_events(rt, [run_fail], project_map=pmap, now_override=fixed_now)[0]
         ev_run_pass = self.gh.build_workflow_run_events(rt, [run_pass], project_map=pmap, now_override=fixed_now)[0]
         self.assertEqual(ev_run_fail["context"]["work_lifecycle"], "blocked")
+        self.assertEqual(ev_run_fail["signal_hint"], "high")
         self.assertGreater(ev_run_fail["valid_until"], fixed_now)
         self.assertEqual(ev_run_pass["context"]["work_lifecycle"], "tested")
+        self.assertEqual(ev_run_pass["signal_hint"], "normal")
         self.assertLess(ev_run_pass["valid_until"], fixed_now)
 
         # Untagged draft release -> tagged published release keeps same numeric source_id
