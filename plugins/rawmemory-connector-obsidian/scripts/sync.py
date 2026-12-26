@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -46,6 +47,9 @@ PARSER_VERSION = 3
 MAX_CHECKPOINT_ENTRIES = 50000
 MAX_INVENTORY_FILES = 50000
 IDLE_VERIFY_SLICE = 16
+DEFAULT_SCAN_TIMEOUT_S = 8.0
+MIN_SCAN_TIMEOUT_S = 1.0
+MAX_SCAN_TIMEOUT_S = 30.0
 
 WIKILINK_RE = re.compile(r"(!?)\[\[([^\[\]|#\n]+)(#[^\[\]|\n]*)?(?:\|([^\[\]\n]*))?\]\]")
 CALLOUT_RE = re.compile(r"^(\s*>+\s*)\[![\w-]+\][+-]?\s*")
@@ -362,14 +366,27 @@ def scan_vault_notes_direct(
     return rows[offset : offset + max_files]
 
 
+def _parse_scan_timeout_s(raw: Any, default: float = DEFAULT_SCAN_TIMEOUT_S) -> float:
+    """Parse optional per-vault scan timeout override, falling back cleanly to 8.0s."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return max(MIN_SCAN_TIMEOUT_S, min(MAX_SCAN_TIMEOUT_S, val))
+
+
 def scan_vault_isolated(
     vault_dir: Path,
     exclude_folders: set,
     max_files: int,
-    timeout_s: float = 4.0,
+    timeout_s: float = DEFAULT_SCAN_TIMEOUT_S,
     offset: int = 0,
 ) -> Tuple[List[Tuple[float, str]], Optional[str]]:
-    """Scan a single vault slice in a short-timeout child process (legacy helper)."""
+    """Scan a single vault slice in an isolated child process (legacy helper)."""
     rc, stdout, _ = run_cmd_safe(
         [
             sys.executable,
@@ -398,7 +415,7 @@ def scan_vault_isolated(
 def scan_vault_inventory_isolated(
     vault_dir: Path,
     exclude_folders: set,
-    timeout_s: float = 8.0,
+    timeout_s: float = DEFAULT_SCAN_TIMEOUT_S,
     max_inventory: int = MAX_INVENTORY_FILES,
 ) -> Tuple[List[Tuple[int, int, str]], int, Optional[str]]:
     """Scan a single vault's full lightweight stat inventory in an isolated child process."""
@@ -732,6 +749,7 @@ def main() -> int:
             "vault_paths": [],
             "exclude_folders": sorted(DEFAULT_EXCLUDES),
             "max_files": "500",
+            "scan_timeout_s": "8",
         }
     )
     exclude = set(parse_csv_list(cfg.get("exclude_folders"))) | DEFAULT_EXCLUDES
@@ -739,6 +757,10 @@ def main() -> int:
         max_files = max(1, min(2000, int(str(cfg.get("max_files") or "500").strip())))
     except ValueError:
         max_files = 500
+    scan_timeout_s = _parse_scan_timeout_s(cfg.get("scan_timeout_s"), DEFAULT_SCAN_TIMEOUT_S)
+    scan_budget_s = max(16.0, min(45.0, scan_timeout_s * 2.0))
+    ingest_budget_s = max(20.0, scan_budget_s + 6.0)
+    verify_budget_s = max(18.0, scan_budget_s + 4.0)
 
     ckpt = {} if rt.is_fixture_mode else rt.load_checkpoint()
     offsets = ckpt.get("offsets") if isinstance(ckpt.get("offsets"), dict) else {}
@@ -803,12 +825,12 @@ def main() -> int:
         turn = (turn + 1) % len(vaults)
 
         for vname, vdir in vaults:
-            if time.monotonic() - t0 > 14.0:
+            if time.monotonic() - t0 > scan_budget_s:
                 degraded = True
                 notes_msg.append("scan_time_budget_reached")
                 break
             key = sha256_text(identities[vdir])
-            rows, dataless, warn = scan_vault_inventory_isolated(vdir, exclude, timeout_s=8.0)
+            rows, dataless, warn = scan_vault_inventory_isolated(vdir, exclude, timeout_s=scan_timeout_s)
             if warn:
                 skipped_vaults += 1
                 degraded = True
@@ -871,7 +893,7 @@ def main() -> int:
     for mtime_ns, size, vname, vdir, rel, sid in dirty_candidates:
         if len(events) >= max_files:
             break
-        if not rt.is_fixture_mode and time.monotonic() - t0 > 20.0:
+        if not rt.is_fixture_mode and time.monotonic() - t0 > ingest_budget_s:
             degraded = True
             notes_msg.append("ingest_time_budget_reached (再次点击同步将继续增量补齐剩余笔记)")
             break
@@ -900,7 +922,7 @@ def main() -> int:
     # Only run lightweight Priority 2 rolling hash verification when we still have budget & time
     if not rt.is_fixture_mode and not degraded and len(events) < max_files and not dirty_candidates:
         for mtime_ns, size, vname, vdir, rel, sid in verify_candidates:
-            if len(events) >= max_files or time.monotonic() - t0 > 18.0:
+            if len(events) >= max_files or time.monotonic() - t0 > verify_budget_s:
                 break
             verify_consumed[vdir] = verify_consumed.get(vdir, 0) + 1
             identity = identities.get(vdir, vname)

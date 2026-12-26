@@ -22,9 +22,10 @@ import json
 import re
 import shutil
 import sys
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
@@ -43,7 +44,30 @@ DEFAULT_PRIVACY = "shareable"
 TTL_24H_MS = 24 * 3600 * 1000
 TTL_72H_MS = 72 * 3600 * 1000
 TTL_14D_MS = 336 * 3600 * 1000
+GH_TRANSIENT_RETRIES = 1
+GH_RETRY_BACKOFF_S = 0.4
 CLOSED_STATES = frozenset({"closed", "merged"})
+_GH_AUTH_ERROR_MARKERS = (
+    "gh auth login",
+    "http 401",
+    "bad credentials",
+    "not logged",
+    "authentication required",
+    "requires authentication",
+)
+_GH_PERMANENT_HTTP_MARKERS = (
+    "http 400",
+    "http 404",
+    "http 405",
+    "http 410",
+    "http 422",
+)
+_GH_CLI_USAGE_MARKERS = (
+    "unknown flag",
+    "unknown command",
+    "unknown shorthand flag",
+    "accepts ",
+)
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_KEY_RE = re.compile(r"\b([A-Z]{2,8}-\d{1,6})\b")
 _BRANCH_ISSUE_RE = re.compile(r"(?:^|[/_\-\s])([a-zA-Z]{2,8}-\d{1,6})(?:$|[/_\-\s])")
@@ -775,6 +799,35 @@ def build_star_events(
     return out
 
 
+def _classify_gh_error(rc: int, err: str) -> Tuple[str, bool]:
+    """Classify a non-zero `gh` invocation into `(error_code, retryable)`.
+
+    Never retries auth (`401`/`403`/rc=4), rate-limit (`429`), missing/broken CLI
+    (`127`/`126`/usage errors), permanent 4xx errors, or full subprocess timeouts (`124`).
+    Retries transient subprocess/network/5xx blips once.
+    """
+    error = (err or "").lower()
+    if rc == 127 or "command not found" in error:
+        return "cli_missing", False
+    if rc == 126:
+        return "unavailable", False
+    if rc == 124:
+        return "timeout", False
+    if "rate limit" in error or "http 429" in error:
+        return "rate_limited", False
+    if rc == 4 or any(s in error for s in _GH_AUTH_ERROR_MARKERS):
+        return "auth_required", False
+    if "http 403" in error:
+        return "permission_denied", False
+    if (
+        rc in (2, 65)
+        or any(s in error for s in _GH_PERMANENT_HTTP_MARKERS)
+        or any(s in error for s in _GH_CLI_USAGE_MARKERS)
+    ):
+        return "unavailable", False
+    return "unavailable", True
+
+
 def _gh_json(
     args: List[str],
     timeout_s: float = 15.0,
@@ -782,6 +835,8 @@ def _gh_json(
     executor: Any = None,
     list_key: Optional[str] = None,
     allow_not_found: bool = False,
+    max_retries: Optional[int] = None,
+    retry_backoff_s: Optional[float] = None,
 ) -> Any:
     """Submit in a stable order. Return only rows or a fixed error code, never CLI output."""
     if executor is not None:
@@ -791,39 +846,31 @@ def _gh_json(
             timeout_s,
             list_key=list_key,
             allow_not_found=allow_not_found,
+            max_retries=max_retries,
+            retry_backoff_s=retry_backoff_s,
         )
-    rc, out, err = run_cmd_safe(["gh", *args], timeout_s=timeout_s)
-    if rc != 0:
-        error = err.lower()
-        if allow_not_found and "http 404" in error:
-            return []
-        if rc == 124:
-            return "timeout"
-        if "rate limit" in error or "http 429" in error:
-            return "rate_limited"
-        if rc == 4 or any(
-            s in error
-            for s in (
-                "gh auth login",
-                "http 401",
-                "bad credentials",
-                "not logged",
-                "authentication required",
-                "requires authentication",
-            )
-        ):
-            return "auth_required"
-        if "http 403" in error:
-            return "permission_denied"
-        return "unavailable"
-    try:
-        parsed = json.loads(out)
-        rows = parsed.get(list_key) if (list_key and isinstance(parsed, dict)) else parsed
-        if isinstance(rows, list) and all(isinstance(r, dict) for r in rows):
-            return rows
-    except ValueError:
-        pass
-    return "invalid_response"
+    retries = GH_TRANSIENT_RETRIES if max_retries is None else max(0, int(max_retries))
+    backoff = GH_RETRY_BACKOFF_S if retry_backoff_s is None else max(0.0, float(retry_backoff_s))
+    for attempt in range(retries + 1):
+        rc, out, err = run_cmd_safe(["gh", *args], timeout_s=timeout_s)
+        if rc != 0:
+            if allow_not_found and "http 404" in (err or "").lower():
+                return []
+            code, retryable = _classify_gh_error(rc, err)
+            if retryable and attempt < retries:
+                if backoff > 0:
+                    time.sleep(backoff)
+                continue
+            return code
+        try:
+            parsed = json.loads(out)
+            rows = parsed.get(list_key) if (list_key and isinstance(parsed, dict)) else parsed
+            if isinstance(rows, list) and all(isinstance(r, dict) for r in rows):
+                return rows
+        except ValueError:
+            pass
+        return "invalid_response"
+    return "unavailable"
 
 
 def _select_target_repos(

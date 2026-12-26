@@ -63,6 +63,14 @@
       "description": "防止超大仓库首次导入过慢，默认按最近修改时间优先同步前 500 篇。",
       "default": "500",
       "group": "性能控制"
+    },
+    {
+      "key": "scan_timeout_s",
+      "type": "string",
+      "label": "单 Vault 扫描超时（秒）",
+      "description": "每个 Vault 独立子进程扫描超时（默认 8 秒，范围 1-30 秒），避免大仓库磁盘争抢误报超时同时隔离 iCloud/TCC 阻塞。",
+      "default": "8",
+      "group": "性能控制"
     }
   ],
   "actions": [
