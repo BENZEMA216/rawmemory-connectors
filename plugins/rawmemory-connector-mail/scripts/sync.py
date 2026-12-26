@@ -25,11 +25,13 @@ import email.errors
 import email.header
 import email.policy
 import email.utils
+import heapq
 import json
 import mailbox
 import os
 import re
 import shutil
+import stat
 import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -42,6 +44,7 @@ from rm_plugin_sdk import (  # noqa: E402
     fully_acknowledged as _is_full_ack,
     PluginRuntime,
     decode_text,
+    is_cloud_dataless,
     iter_files_limited,
     now_ms,
     parse_csv_list,
@@ -54,6 +57,16 @@ PLUGIN_ID = "rawmemory-connector-mail"
 SOURCE_NS = "email.local"
 DEFAULT_PRIVACY = "local_only"
 TTL_14D_MS = 14 * 24 * 3600 * 1000
+MAX_MAIL_MESSAGE_BYTES = 10 * 1024 * 1024  # 10 MiB per .eml / .emlx / mbox message
+MAX_MBOX_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB per .mbox archive
+_SAFE_MAIL_CLI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}$")
+INBOX_FOLDER_HINTS = frozenset({"inbox", "收件箱"})
+DRAFT_FOLDER_HINTS = frozenset({"draft", "drafts", "草稿", "草稿箱", "flagged", "starred", "important", "重要"})
+ARCHIVE_FOLDER_HINTS = frozenset({"archive", "archives", "all mail", "归档", "所有邮件", "全部邮件"})
+TRASH_FOLDER_HINTS = frozenset(
+    {"trash", "deleted messages", "deleted items", "bin", "junk", "spam", "废纸篓", "已删除", "垃圾邮件"}
+)
+CONTAINER_MBOX_NAMES = frozenset({"[gmail]", "[google mail]"})
 
 STRIPPED_HEADERS = frozenset(
     {
@@ -208,6 +221,52 @@ def _sanitize_filename(raw: Optional[str]) -> str:
     return base[:160]
 
 
+def _estimate_mime_part_size(part: email.message.Message) -> Optional[int]:
+    """Estimate attachment byte size without base64-decoding large payloads into RAM."""
+    payload = part.get_payload(decode=False)
+    if payload is None or isinstance(payload, list):
+        return None
+    cte = (part.get("Content-Transfer-Encoding") or "").strip().lower()
+    if isinstance(payload, str):
+        if cte == "base64":
+            total_chars = (
+                len(payload)
+                - payload.count("\n")
+                - payload.count("\r")
+                - payload.count(" ")
+                - payload.count("\t")
+            )
+            if total_chars < 4:
+                return 0
+            tail = payload[-16:].rstrip()
+            pad = 2 if tail.endswith("==") else (1 if tail.endswith("=") else 0)
+            return max(0, (total_chars // 4) * 3 - pad)
+        if cte == "quoted-printable":
+            soft_crlf = payload.count("=\r\n")
+            soft_lf = payload.count("=\n") - soft_crlf
+            hex_escapes = max(0, payload.count("=") - soft_crlf - soft_lf)
+            return max(0, len(payload) - soft_crlf * 3 - soft_lf * 2 - hex_escapes * 2)
+        if payload.isascii():
+            return len(payload)
+        return len(payload.encode("utf-8", errors="surrogateescape"))
+    if isinstance(payload, (bytes, bytearray)):
+        if cte == "base64":
+            total_chars = (
+                len(payload)
+                - payload.count(b"\n")
+                - payload.count(b"\r")
+                - payload.count(b" ")
+                - payload.count(b"\t")
+            )
+            if total_chars < 4:
+                return 0
+            tail = bytes(payload[-16:]).rstrip()
+            pad = 2 if tail.endswith(b"==") else (1 if tail.endswith(b"=") else 0)
+            return max(0, (total_chars // 4) * 3 - pad)
+        return len(payload)
+    return None
+
+
 def _extract_mime_attachments(msg: email.message.Message) -> List[Dict[str, Any]]:
     """Extract strictly safe attachment metadata (filename, content_type, byte_size, is_inline)."""
     attachments: List[Dict[str, Any]] = []
@@ -230,8 +289,7 @@ def _extract_mime_attachments(msg: email.message.Message) -> List[Dict[str, Any]
             return
         # Never leak raw forwarded message bodies via metadata
         fname = _sanitize_filename(raw_name) or f"attachment.{ctype.split('/')[-1][:12]}"
-        raw_bytes = part.get_payload(decode=True)
-        byte_size = len(raw_bytes) if isinstance(raw_bytes, (bytes, bytearray)) else None
+        byte_size = _estimate_mime_part_size(part)
         key = (fname.lower(), ctype, is_inline)
         if key in seen:
             return
@@ -365,33 +423,153 @@ def _resolve_emlx_folder_label(path: Path, root: Optional[Path] = None) -> str:
     return path.parent.name or "apple-mail"
 
 
-def _iter_emlx_newest_first(root: Path, max_files: int) -> List[Path]:
-    """Walk `.emlx` files safely (bounded scan) and return the newest `max_files` by mtime desc."""
+def _read_mail_file_bytes(
+    path: Path,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Tuple[Optional[bytes], int]:
+    """Read a regular, non-dataless, non-symlink mail file safely with a hard RAM cap."""
+    limit = MAX_MAIL_MESSAGE_BYTES if max_bytes is None else max_bytes
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Not a regular mail file")
+    if is_cloud_dataless(st) or st.st_size > limit:
+        return None, 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        current = os.fstat(fh.fileno())
+        if not os.path.samestat(current, st) or not stat.S_ISREG(current.st_mode):
+            raise OSError("Mail file changed during read")
+        if is_cloud_dataless(current) or current.st_size > limit:
+            return None, 0
+        raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        return None, 0
+    return raw, int(current.st_mtime * 1000)
+
+
+def _open_safe_mbox(
+    path: Path,
+    *,
+    max_mbox_bytes: Optional[int] = None,
+) -> Tuple[Optional[mailbox.mbox], int]:
+    """Validate regular/non-symlink/non-dataless/size bounds before opening an mbox archive."""
+    limit = MAX_MBOX_FILE_BYTES if max_mbox_bytes is None else max_mbox_bytes
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Not a regular mbox file")
+    if is_cloud_dataless(st) or st.st_size > limit:
+        return None, 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        current = os.fstat(fd)
+        if not os.path.samestat(current, st) or not stat.S_ISREG(current.st_mode):
+            raise OSError("mbox file changed before open")
+        if is_cloud_dataless(current) or current.st_size > limit:
+            return None, 0
+    finally:
+        os.close(fd)
+    mb = mailbox.mbox(str(path), create=False)
+    try:
+        mb_file = getattr(mb, "_file", None)
+        if mb_file is None or not os.path.samestat(os.fstat(mb_file.fileno()), st):
+            raise OSError("mbox target changed during open")
+    except Exception:
+        mb.close()
+        raise
+    return mb, int(st.st_mtime * 1000)
+
+
+def _read_mbox_message_bounded(
+    mb: mailbox.mbox,
+    key: Any,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Optional[bytes]:
+    """Read a single mbox message bounded to `max_bytes` without unbounded RAM allocation."""
+    limit = MAX_MAIL_MESSAGE_BYTES if max_bytes is None else max_bytes
+    with closing(mb.get_file(key)) as mf:
+        raw = mf.read(limit + 1)
+    if len(raw) > limit:
+        return None
+    if os.linesep != "\n":
+        raw = raw.replace(os.linesep.encode("ascii"), b"\n")
+    return raw
+
+
+def _emlx_mailbox_priority(dirname: str) -> Optional[int]:
+    """Rank Apple Mail directories so INBOX and Sent are scanned before Archive / All Mail."""
+    low = dirname.strip().lower()
+    is_mbox = low.endswith(".mbox")
+    label = low[:-5].strip() if is_mbox else low
+    if label in INBOX_FOLDER_HINTS:
+        return 0
+    if label in SENT_FOLDER_HINTS:
+        return 1
+    if label in DRAFT_FOLDER_HINTS:
+        return 3
+    if label in ARCHIVE_FOLDER_HINTS:
+        return 4
+    if label in TRASH_FOLDER_HINTS:
+        return 5
+    if is_mbox and label not in CONTAINER_MBOX_NAMES:
+        return 2
+    return None
+
+
+def _iter_emlx_newest_first(root: Path, max_files: int, *, scan_cap: Optional[int] = None) -> List[Path]:
+    """Walk `.emlx` files priority-first (INBOX/Sent before Archive/All Mail) and return newest by mtime."""
     if max_files <= 0 or root.is_symlink() or not root.is_dir():
         return []
-    scan_cap = max(max_files * 25, 10000)
+    cap = scan_cap if scan_cap is not None else max(max_files * 25, 10000)
+    if cap <= 0:
+        return []
     scored: List[Tuple[int, str, Path]] = []
     scanned = 0
-    for dirpath, dirnames, filenames in os.walk(str(root)):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        for fname in sorted(filenames):
-            if fname.startswith(".") or not fname.lower().endswith(".emlx"):
-                continue
-            p = Path(dirpath) / fname
-            if p.is_symlink():
+    # Heap items: (priority, depth, path_str, path_obj, inherited_priority)
+    heap: List[Tuple[int, int, str, Path, Optional[int]]] = [(2, 0, str(root), root, None)]
+    while heap and scanned < cap:
+        _prio, depth, _dstr, cur_dir, inherited = heapq.heappop(heap)
+        try:
+            with os.scandir(str(cur_dir)) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
                 continue
             try:
-                st = p.stat()
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    own = _emlx_mailbox_priority(name)
+                    if own is not None:
+                        child_inherited: Optional[int] = own
+                        child_prio = own
+                    elif inherited is not None:
+                        child_inherited = inherited
+                        child_prio = inherited
+                    else:
+                        child_inherited = None
+                        child_prio = 2
+                    child_path = Path(entry.path)
+                    heapq.heappush(heap, (child_prio, depth + 1, entry.path, child_path, child_inherited))
+                    continue
+                if not name.lower().endswith(".emlx"):
+                    continue
+                st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if not p.is_file():
+            if not stat.S_ISREG(st.st_mode) or is_cloud_dataless(st) or st.st_size > MAX_MAIL_MESSAGE_BYTES:
                 continue
-            scored.append((int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), str(p), p))
+            p = Path(entry.path)
+            scored.append((int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), entry.path, p))
             scanned += 1
-            if scanned >= scan_cap:
+            if scanned >= cap:
                 break
-        if scanned >= scan_cap:
-            break
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [item[2] for item in scored[:max_files]]
 
@@ -845,12 +1023,17 @@ def parse_mail_files(
         folder = p.parent.name or "mail"
         if suf == ".mbox":
             try:
-                file_time = int(p.stat().st_mtime * 1000)
-                with closing(mailbox.mbox(str(p), create=False)) as mb:
+                mb, file_time = _open_safe_mbox(p)
+                if mb is None:
+                    continue
+                with closing(mb):
                     for key in mb.iterkeys():
                         if len(records) >= max_messages:
                             break
-                        parsed = email.message_from_bytes(mb.get_bytes(key), policy=email.policy.default)
+                        raw_msg = _read_mbox_message_bounded(mb, key)
+                        if raw_msg is None:
+                            continue
+                        parsed = email.message_from_bytes(raw_msg, policy=email.policy.default)
                         rec = _mime_message_to_record(
                             rt,
                             parsed,
@@ -865,14 +1048,16 @@ def parse_mail_files(
                 continue
         else:
             try:
-                raw = p.read_bytes()
+                raw, file_time = _read_mail_file_bytes(p)
+                if raw is None:
+                    continue
                 parsed = email.message_from_bytes(raw, policy=email.policy.default)
                 rec = _mime_message_to_record(
                     rt,
                     parsed,
                     folder_label=folder,
                     locator=p.name,
-                    file_time=int(p.stat().st_mtime * 1000),
+                    file_time=file_time,
                     origin="eml",
                 )
                 if rec is not None:
@@ -886,14 +1071,17 @@ def parse_mail_files(
                 break
             files_scanned += 1
             try:
-                raw, emlx_meta = _parse_emlx_bytes(p.read_bytes())
+                raw_file, file_time = _read_mail_file_bytes(p)
+                if raw_file is None:
+                    continue
+                raw, emlx_meta = _parse_emlx_bytes(raw_file)
                 parsed = email.message_from_bytes(raw, policy=email.policy.default)
                 rec = _mime_message_to_record(
                     rt,
                     parsed,
                     folder_label=_resolve_emlx_folder_label(p, root=root),
                     locator=p.name,
-                    file_time=int(p.stat().st_mtime * 1000),
+                    file_time=file_time,
                     origin="emlx",
                     emlx_meta=emlx_meta,
                 )
@@ -1258,7 +1446,10 @@ def fetch_lark_mail_cli_records(
         return [], "lark_mail_cli_missing"
     os.environ.setdefault("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1")
     os.environ.setdefault("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1")
+    os.environ.setdefault("LARK_CLI_NO_PROXY_WARN", "1")
     mb = (mailbox_id or "me").strip() or "me"
+    if not _SAFE_MAIL_CLI_ID_RE.match(mb):
+        return [], "lark_mail_invalid_mailbox"
     limit = max(1, min(200, int(max_messages)))
     bounded_days = max(1, min(90, int(days_back)))
     now_utc = datetime.now(timezone.utc)
@@ -1304,7 +1495,7 @@ def fetch_lark_mail_cli_records(
         for row in data_obj.get("messages") or []:
             if isinstance(row, dict) and row.get("message_id"):
                 mid = str(row["message_id"]).strip()
-                if mid and mid not in ids_for_folder:
+                if mid and _SAFE_MAIL_CLI_ID_RE.match(mid) and mid not in ids_for_folder:
                     ids_for_folder.append(mid)
                     if len(ids_for_folder) >= limit:
                         break
@@ -1382,7 +1573,9 @@ def _iter_local_mail_files(
             had_error = True
             continue
         for dirpath, dirnames, filenames in os.walk(str(root)):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+            )
             for fname in sorted(filenames):
                 if fname.startswith("."):
                     continue
@@ -1390,10 +1583,9 @@ def _iter_local_mail_files(
                 if not (low.endswith(".eml") or low.endswith(".mbox")):
                     continue
                 p = Path(dirpath) / fname
-                if p.is_symlink():
-                    continue
                 try:
-                    if not p.is_file():
+                    st = p.lstat()
+                    if not stat.S_ISREG(st.st_mode) or is_cloud_dataless(st):
                         continue
                     resolved = p.resolve()
                 except OSError:
@@ -1406,7 +1598,7 @@ def _iter_local_mail_files(
                 try:
                     rel = resolved.relative_to(root_real).as_posix()
                 except ValueError:
-                    rel = p.name
+                    continue
                 found.append((root_idx, rel, p))
                 if len(found) >= scan_cap:
                     break
@@ -1439,8 +1631,10 @@ def _collect_local_records(
             folder = p.parent.name or "mail"
             if suf == ".mbox":
                 try:
-                    file_time = int(p.stat().st_mtime * 1000)
-                    with closing(mailbox.mbox(str(p), create=False)) as mb:
+                    mb, file_time = _open_safe_mbox(p)
+                    if mb is None:
+                        continue
+                    with closing(mb):
                         for idx, key in enumerate(mb.iterkeys()):
                             item_hash = sha256_text(f"{root_idx}:{rel}#{idx:08d}")[:24]
                             if item_hash in active_seen:
@@ -1449,7 +1643,11 @@ def _collect_local_records(
                                 has_more = True
                                 return recs, newly_seen, has_more, had_err
                             try:
-                                parsed = email.message_from_bytes(mb.get_bytes(key), policy=email.policy.default)
+                                raw_msg = _read_mbox_message_bounded(mb, key)
+                                if raw_msg is None:
+                                    newly_seen.append(item_hash)
+                                    continue
+                                parsed = email.message_from_bytes(raw_msg, policy=email.policy.default)
                                 rec = _mime_message_to_record(
                                     rt,
                                     parsed,
@@ -1475,8 +1673,11 @@ def _collect_local_records(
                     has_more = True
                     return recs, newly_seen, has_more, had_err
                 try:
-                    file_time = int(p.stat().st_mtime * 1000)
-                    parsed = email.message_from_bytes(p.read_bytes(), policy=email.policy.default)
+                    raw_file, file_time = _read_mail_file_bytes(p)
+                    if raw_file is None:
+                        newly_seen.append(item_hash)
+                        continue
+                    parsed = email.message_from_bytes(raw_file, policy=email.policy.default)
                     rec = _mime_message_to_record(
                         rt,
                         parsed,
@@ -1533,14 +1734,18 @@ def _collect_apple_mail_records(
                 has_more = True
                 return recs, newly_seen, has_more, had_err
             try:
-                raw, emlx_meta = _parse_emlx_bytes(p.read_bytes())
+                raw_file, file_time = _read_mail_file_bytes(p)
+                if raw_file is None:
+                    newly_seen.append(item_hash)
+                    continue
+                raw, emlx_meta = _parse_emlx_bytes(raw_file)
                 parsed = email.message_from_bytes(raw, policy=email.policy.default)
                 rec = _mime_message_to_record(
                     rt,
                     parsed,
                     folder_label=_resolve_emlx_folder_label(p, root=apple_mail),
                     locator=p.name,
-                    file_time=int(p.stat().st_mtime * 1000),
+                    file_time=file_time,
                     origin="emlx",
                     emlx_meta=emlx_meta,
                 )

@@ -15,6 +15,7 @@ Uses the official local `lark-cli` in strictly read-only `--as user` mode:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -582,8 +583,18 @@ def build_lark_doc_event(
     return ev
 
 
+_SAFE_LARK_CLI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _ensure_lark_cli_env() -> None:
+    os.environ.setdefault("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1")
+    os.environ.setdefault("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1")
+    os.environ.setdefault("LARK_CLI_NO_PROXY_WARN", "1")
+
+
 def _check_user_auth_status() -> Tuple[bool, Optional[str]]:
     """Fast non-blocking check whether `lark-cli` has an active user OAuth token."""
+    _ensure_lark_cli_env()
     rc, out, err = run_cmd_safe(["lark-cli", "auth", "status", "--json"], timeout_s=6.0)
     parsed = _parse_cli_json(out)
     if isinstance(parsed, dict):
@@ -603,6 +614,7 @@ def _check_user_auth_status() -> Tuple[bool, Optional[str]]:
 
 
 def _run_drive_search(flag: str, since_arg: str, sort: str, page_size: int) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    _ensure_lark_cli_env()
     rc, out, err = run_cmd_safe(
         [
             "lark-cli",
@@ -630,6 +642,7 @@ def _run_drive_search(flag: str, since_arg: str, sort: str, page_size: int) -> T
 
 
 def _fetch_wiki_spaces() -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    _ensure_lark_cli_env()
     rc, out, err = run_cmd_safe(
         ["lark-cli", "wiki", "+space-list", "--as", "user", "--page-size", "50", "--format", "json"],
         timeout_s=15.0,
@@ -641,6 +654,10 @@ def _fetch_wiki_spaces() -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]
 
 
 def _fetch_wiki_nodes(space_id: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    _ensure_lark_cli_env()
+    clean_sid = str(space_id or "").strip()
+    if not _SAFE_LARK_CLI_ID_RE.match(clean_sid):
+        return None, "invalid_id"
     rc, out, err = run_cmd_safe(
         [
             "lark-cli",
@@ -649,7 +666,7 @@ def _fetch_wiki_nodes(space_id: str) -> Tuple[Optional[List[Dict[str, Any]]], Op
             "--as",
             "user",
             "--space-id",
-            space_id,
+            clean_sid,
             "--page-size",
             "50",
             "--format",
@@ -664,6 +681,10 @@ def _fetch_wiki_nodes(space_id: str) -> Tuple[Optional[List[Dict[str, Any]]], Op
 
 
 def _fetch_doc_markdown(token: str) -> Tuple[str, Optional[int], Optional[str]]:
+    _ensure_lark_cli_env()
+    clean_tok = str(token or "").strip()
+    if not _SAFE_LARK_CLI_ID_RE.match(clean_tok):
+        return "", None, "invalid_id"
     rc, out, err = run_cmd_safe(
         [
             "lark-cli",
@@ -672,7 +693,7 @@ def _fetch_doc_markdown(token: str) -> Tuple[str, Optional[int], Optional[str]]:
             "--as",
             "user",
             "--doc",
-            token,
+            clean_tok,
             "--doc-format",
             "markdown",
             "--detail",

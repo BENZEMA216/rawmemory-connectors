@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -39,12 +40,14 @@ SOURCE_NS = "meetings.lark"
 DEFAULT_PRIVACY = "local_only"
 MAX_TRANSCRIPT_CHARS = 48000
 MAX_DOC_MARKDOWN_CHARS = 24000
+SYNC_WALL_BUDGET_S = 45.0
 AUTH_LOGIN_HINT = "lark-cli auth login --domain vc,minutes,note,docs,calendar"
 
 _SPEAKER_LINE_RE = re.compile(
     r"^([^\s:：][^\n:：]{0,48}?)\s+(?:\d{1,2}:)?\d{2}:\d{2}(?:\.\d{1,3})?\s*$"
 )
-_DOC_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
+_DOC_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{5,127}$")
+_CLI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _SAFE_URL_RE = re.compile(r"^https?://[^\s<>\"']{4,1000}$", re.IGNORECASE)
 _OPAQUE_ID_RE = re.compile(
     r"^(?:(?:ou|on|cli|oc|om|u|user|uid|usr|open)_[A-Za-z0-9_-]{4,}|"
@@ -52,6 +55,43 @@ _OPAQUE_ID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
     re.IGNORECASE,
 )
+INLINE_SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
+    # Full multi-line PEM private key block (header + base64 body + footer)
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    # Truncated PEM fallback when max_body_chars cuts off the END line (supports YAML indent & `>` quotes)
+    re.compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]+[A-Za-z0-9+/=_-]+)*"
+        r"(?:\r?\n[ \t>]*[A-Za-z0-9-]+:[ \t]*[^\r\n]*)*"
+        r"(?:(?:\r?\n[ \t>]*)?(?:\r?\n[ \t>]*[A-Za-z0-9+/=_-]+[ \t]*)+)?"
+        r"(?:\r?\n[ \t>]*-----END[^\r\n]*)?"
+    ),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+)
+
+
+def _redact_inline_secrets(text: str) -> Tuple[str, bool]:
+    """Scrub embedded private keys and high-confidence API tokens before storing."""
+    if not text:
+        return text, False
+    redacted = text
+    changed = False
+    for pat in INLINE_SECRET_PATTERNS:
+        updated, count = pat.subn("[REDACTED_SECRET]", redacted)
+        if count:
+            redacted = updated
+            changed = True
+    return redacted, changed
+
+
+def _is_safe_cli_id(value: str) -> bool:
+    return bool(value and _CLI_ID_RE.match(value))
+
+
+def _is_safe_page_token(value: str) -> bool:
+    return bool(value and len(value) <= 512 and not value.startswith("-") and all(32 < ord(c) < 127 for c in value))
 
 
 def _is_opaque_platform_id(value: str) -> bool:
@@ -667,9 +707,46 @@ def build_meeting_events(
             transcript_source = _safe_str(raw.get("transcript_source"), 40)
             if not transcript_source:
                 transcript_source = "minutes" if (transcript and minute_token) else ("note" if transcript else "none")
-        transcript_speakers = _extract_transcript_speakers(transcript)
 
         display_topic = topic or f"视频会议 {meeting_no or meeting_id}"
+        secret_redacted = False
+        display_topic, red = _redact_inline_secrets(display_topic)
+        secret_redacted = secret_redacted or red
+        summary, red = _redact_inline_secrets(summary)
+        secret_redacted = secret_redacted or red
+        note_markdown, red = _redact_inline_secrets(note_markdown)
+        secret_redacted = secret_redacted or red
+        transcript, red = _redact_inline_secrets(transcript)
+        secret_redacted = secret_redacted or red
+        if todos:
+            redacted_todos: List[Dict[str, Any]] = []
+            for td in todos:
+                td_copy = dict(td)
+                td_copy["content"], red = _redact_inline_secrets(str(td_copy.get("content") or ""))
+                secret_redacted = secret_redacted or red
+                redacted_todos.append(td_copy)
+            todos = redacted_todos
+        if chapters:
+            redacted_chapters: List[Dict[str, Any]] = []
+            for ch in chapters:
+                ch_copy = dict(ch)
+                ch_copy["title"], red = _redact_inline_secrets(str(ch_copy.get("title") or ""))
+                secret_redacted = secret_redacted or red
+                if ch_copy.get("summary"):
+                    ch_copy["summary"], red = _redact_inline_secrets(str(ch_copy["summary"]))
+                    secret_redacted = secret_redacted or red
+                redacted_chapters.append(ch_copy)
+            chapters = redacted_chapters
+        if keywords:
+            redacted_kw: List[str] = []
+            for kw in keywords:
+                kw_clean, red = _redact_inline_secrets(kw)
+                secret_redacted = secret_redacted or red
+                if kw_clean:
+                    redacted_kw.append(kw_clean)
+            keywords = redacted_kw
+        transcript_speakers = _extract_transcript_speakers(transcript)
+
         body = _render_meeting_markdown(
             topic=display_topic,
             meeting_id=meeting_id,
@@ -784,24 +861,26 @@ def build_meeting_events(
             or "participants"
         )
 
-        out.append(
-            rt.make_event(
-                kind="meeting_record",
-                t_start=t_start,
-                t_end=t_end if t_end > t_start else None,
-                source_id=source_id,
-                title=display_topic,
-                text=body,
-                actor=actor,
-                tags=tags,
-                context=ctx,
-                anchors=anchors,
-                locator=locator or None,
-                privacy_tier="local_only",
-                signal_hint=signal_hint,
-                content_hash_extra=content_hash_extra,
-            )
+        ev = rt.make_event(
+            kind="meeting_record",
+            t_start=t_start,
+            t_end=t_end if t_end > t_start else None,
+            source_id=source_id,
+            title=display_topic,
+            text=body,
+            actor=actor,
+            tags=tags,
+            context=ctx,
+            anchors=anchors,
+            locator=locator or None,
+            privacy_tier="local_only",
+            pii_tags=["secret_redacted"] if secret_redacted else [],
+            signal_hint=signal_hint,
+            content_hash_extra=content_hash_extra,
         )
+        if secret_redacted:
+            ev["privacy"]["tier"] = "local_only"
+        out.append(ev)
     return out
 
 
@@ -819,7 +898,7 @@ def _date_chunks(days_back: int, *, now_local: Optional[datetime] = None) -> Lis
     return chunks
 
 
-def _resolve_open_id_names(records: Sequence[Dict[str, Any]]) -> None:
+def _resolve_open_id_names(records: Sequence[Dict[str, Any]], *, timeout_s: float = 10.0) -> None:
     """Best-effort read-only contact lookup for unresolved `ou_*` participant IDs (never blocks)."""
     unresolved: List[str] = []
     seen = set()
@@ -833,7 +912,7 @@ def _resolve_open_id_names(records: Sequence[Dict[str, Any]]) -> None:
         ):
             return
         oid = _safe_str(item.get("open_id") or item.get("id"), 128)
-        if oid.lower().startswith("ou_") and oid not in seen:
+        if oid.lower().startswith("ou_") and _is_safe_cli_id(oid) and oid not in seen:
             seen.add(oid)
             unresolved.append(oid)
 
@@ -848,7 +927,7 @@ def _resolve_open_id_names(records: Sequence[Dict[str, Any]]) -> None:
 
     rc, out, _ = _run_lark_cli(
         ["contact", "+search-user", "--as", "user", "--user-ids", ",".join(unresolved), "--format", "json"],
-        timeout_s=10.0,
+        timeout_s=timeout_s,
     )
     if rc != 0:
         return
@@ -889,19 +968,41 @@ def _fetch_live_meetings(
     notes: List[str],
     pending_retries: Optional[Dict[str, Dict[str, Any]]] = None,
     delivered_transcripts: Optional[Dict[str, Dict[str, Any]]] = None,
+    wall_budget_s: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """Read finished meetings & artifacts via official `lark-cli` (read-only, bounded)."""
     records_by_id: Dict[str, Dict[str, Any]] = {}
     ordered_ids: List[str] = []
     auth_required = False
+    budget_total = SYNC_WALL_BUDGET_S if wall_budget_s is None else max(1.0, float(wall_budget_s))
+    deadline = time.monotonic() + budget_total
+
+    def _remaining_s() -> float:
+        return deadline - time.monotonic()
+
+    def _budget_exceeded(min_needed_s: float = 1.0) -> bool:
+        return _remaining_s() <= min_needed_s
+
+    def _capped_timeout(requested_s: float) -> float:
+        return max(1.0, min(requested_s, _remaining_s()))
+
+    def _record_budget_note(stage: str) -> None:
+        tag = f"wall_budget_reached({stage})"
+        if tag not in notes:
+            notes.append(tag)
 
     # 1. Search finished meetings across <=30-day chunks (newest chunk first)
+    search_budget_hit = False
     for start_str, end_str in reversed(_date_chunks(days_back)):
-        if len(ordered_ids) >= max_meetings:
+        if len(ordered_ids) >= max_meetings or search_budget_hit:
             break
         page_token = ""
         for _ in range(10):
             if len(ordered_ids) >= max_meetings:
+                break
+            if _budget_exceeded():
+                _record_budget_note("vc_search")
+                search_budget_hit = True
                 break
             cmd = [
                 "vc",
@@ -918,8 +1019,11 @@ def _fetch_live_meetings(
                 "json",
             ]
             if page_token:
+                if not _is_safe_page_token(page_token):
+                    notes.append("vc_search_skipped(invalid_page_token)")
+                    break
                 cmd.extend(["--page-token", page_token])
-            rc, out, err = _run_lark_cli(cmd, timeout_s=20.0)
+            rc, out, err = _run_lark_cli(cmd, timeout_s=_capped_timeout(20.0))
             parsed = _parse_cli_json(out)
             items = _extract_list(parsed, ["items", "meetings", "meeting_list"])
             if rc != 0 or items is None:
@@ -962,10 +1066,17 @@ def _fetch_live_meetings(
 
     # 2. Batch fetch meeting details (`note_id`, `minute_token`, `meeting_no`, `topic`, times)
     for i in range(0, len(ordered_ids), 50):
-        batch_ids = ordered_ids[i : i + 50]
+        batch_ids = [mid for mid in ordered_ids[i : i + 50] if _is_safe_cli_id(mid)]
+        if not batch_ids:
+            continue
+        if _budget_exceeded():
+            _record_budget_note("vc_detail")
+            for rem_mid in ordered_ids[i:]:
+                records_by_id[rem_mid]["_partial_error"] = "wall_budget_reached"
+            break
         rc, out, err = _run_lark_cli(
             ["vc", "+detail", "--as", "user", "--meeting-ids", ",".join(batch_ids), "--format", "json"],
-            timeout_s=20.0,
+            timeout_s=_capped_timeout(20.0),
         )
         details = _extract_list(_parse_cli_json(out), ["items", "meetings", "meeting_list", "details"])
         if rc == 0 and details is not None:
@@ -979,15 +1090,21 @@ def _fetch_live_meetings(
             reason = _classify_cli_error(rc, out, err)
             if reason == "auth_required":
                 return [], True
-            notes.append(f"vc_detail_skipped({reason})")
+            if f"vc_detail_skipped({reason})" not in notes:
+                notes.append(f"vc_detail_skipped({reason})")
+            for failed_mid in batch_ids:
+                records_by_id[failed_mid]["_partial_error"] = f"vc_detail:{reason}"
 
     # 3. Participant snapshots & meeting metadata (`vc meeting get --with-participants`)
     if include_participants:
         for mid in ordered_ids:
+            if _budget_exceeded():
+                _record_budget_note("participants")
+                break
             params_json = json.dumps({"meeting_id": mid, "with_participants": True}, separators=(",", ":"))
             rc, out, err = _run_lark_cli(
                 ["vc", "meeting", "get", "--as", "user", "--params", params_json, "--format", "json"],
-                timeout_s=15.0,
+                timeout_s=_capped_timeout(15.0),
             )
             data = _unwrap_data(_parse_cli_json(out))
             if rc == 0 and isinstance(data, dict):
@@ -1017,17 +1134,23 @@ def _fetch_live_meetings(
                     notes.append(f"participants_skipped({reason})")
                 if reason == "permission_denied":
                     break
-        _resolve_open_id_names([records_by_id[mid] for mid in ordered_ids])
+        if not _budget_exceeded(2.0):
+            _resolve_open_id_names([records_by_id[mid] for mid in ordered_ids], timeout_s=_capped_timeout(10.0))
 
     # 4. Bridge any missing `minute_token` via `vc +recording` when minutes are requested
     if include_minutes:
-        missing_min_ids = [mid for mid in ordered_ids if not records_by_id[mid].get("minute_token")]
+        missing_min_ids = [
+            mid for mid in ordered_ids if not records_by_id[mid].get("minute_token") and _is_safe_cli_id(mid)
+        ]
         if missing_min_ids:
             for i in range(0, len(missing_min_ids), 30):
+                if _budget_exceeded():
+                    _record_budget_note("vc_recording")
+                    break
                 batch_ids = missing_min_ids[i : i + 30]
                 rc, out, err = _run_lark_cli(
                     ["vc", "+recording", "--as", "user", "--meeting-ids", ",".join(batch_ids), "--format", "json"],
-                    timeout_s=15.0,
+                    timeout_s=_capped_timeout(15.0),
                 )
                 recs = _extract_list(_parse_cli_json(out), ["items", "recordings", "meetings"])
                 if rc == 0 and recs is not None:
@@ -1063,7 +1186,7 @@ def _fetch_live_meetings(
                         mtok = _safe_str(prev_del.get("minute_token"), 128)
                         if mtok:
                             rec["minute_token"] = mtok
-                if mtok:
+                if mtok and _is_safe_cli_id(mtok):
                     token_to_mids.setdefault(mtok, []).append(mid)
 
             def _build_minutes_cmd(toks: Sequence[str]) -> List[str]:
@@ -1136,8 +1259,20 @@ def _fetch_live_meetings(
 
             all_tokens = list(token_to_mids.keys())
             for i in range(0, len(all_tokens), 20):
+                if _budget_exceeded():
+                    _record_budget_note("minutes_detail")
+                    for rem_tok in all_tokens[i:]:
+                        for mid in token_to_mids.get(rem_tok, []):
+                            rec = records_by_id[mid]
+                            rec["_minutes_state"] = "transient_error"
+                            rec["_minutes_error"] = "wall_budget_reached"
+                    break
                 batch_toks = all_tokens[i : i + 20]
-                rc, out, err = _run_lark_cli(_build_minutes_cmd(batch_toks), timeout_s=25.0, cwd=tmp_dir)
+                rc, out, err = _run_lark_cli(
+                    _build_minutes_cmd(batch_toks),
+                    timeout_s=_capped_timeout(25.0),
+                    cwd=tmp_dir,
+                )
                 min_items = _extract_list(_parse_cli_json(out), ["minutes", "items"])
                 if rc == 0 and min_items is not None:
                     _apply_minutes_items(min_items, batch_toks)
@@ -1146,9 +1281,19 @@ def _fetch_live_meetings(
                     if reason == "auth_required":
                         return [], True
                     if _is_revocation_reason(reason) and len(batch_toks) > 1:
-                        for single_tok in batch_toks:
+                        for idx_t, single_tok in enumerate(batch_toks):
+                            if _budget_exceeded():
+                                _record_budget_note("minutes_detail")
+                                for rem_tok in batch_toks[idx_t:]:
+                                    for mid in token_to_mids.get(rem_tok, []):
+                                        rec = records_by_id[mid]
+                                        rec["_minutes_state"] = "transient_error"
+                                        rec["_minutes_error"] = "wall_budget_reached"
+                                break
                             s_rc, s_out, s_err = _run_lark_cli(
-                                _build_minutes_cmd([single_tok]), timeout_s=25.0, cwd=tmp_dir
+                                _build_minutes_cmd([single_tok]),
+                                timeout_s=_capped_timeout(25.0),
+                                cwd=tmp_dir,
                             )
                             s_items = _extract_list(_parse_cli_json(s_out), ["minutes", "items"])
                             if s_rc == 0 and s_items is not None:
@@ -1192,14 +1337,26 @@ def _fetch_live_meetings(
 
         # 6. Fetch Note details (`note +detail`), doc tokens, note body & unified/normal verbatim transcript
         if include_notes:
-            for mid in ordered_ids:
+            for idx_m, mid in enumerate(ordered_ids):
                 rec = records_by_id[mid]
                 note_id = _safe_str(rec.get("note_id"), 128)
                 if not note_id:
                     continue
+                if not _is_safe_cli_id(note_id):
+                    if "note_detail_skipped(invalid_id)" not in notes:
+                        notes.append("note_detail_skipped(invalid_id)")
+                    rec["_partial_error"] = "note_detail:invalid_id"
+                    continue
+                if _budget_exceeded():
+                    _record_budget_note("notes")
+                    for rem_mid in ordered_ids[idx_m:]:
+                        rem_rec = records_by_id[rem_mid]
+                        if _safe_str(rem_rec.get("note_id"), 128) and not rem_rec.get("transcript"):
+                            rem_rec["_partial_error"] = "wall_budget_reached"
+                    break
                 rc, out, err = _run_lark_cli(
                     ["note", "+detail", "--as", "user", "--note-id", note_id, "--format", "json"],
-                    timeout_s=15.0,
+                    timeout_s=_capped_timeout(15.0),
                 )
                 data = _unwrap_data(_parse_cli_json(out))
                 if rc != 0 or not isinstance(data, dict):
@@ -1208,6 +1365,7 @@ def _fetch_live_meetings(
                         return [], True
                     if f"note_detail_skipped({reason})" not in notes:
                         notes.append(f"note_detail_skipped({reason})")
+                    rec["_partial_error"] = f"note_detail:{reason}"
                     continue
 
                 display_type = _safe_str(data.get("note_display_type"), 32).lower() or "unknown"
@@ -1221,6 +1379,15 @@ def _fetch_live_meetings(
                 # Fetch AI Note main markdown document if available
                 note_doc_tok = _safe_str(rec.get("note_doc_token"), 128)
                 if note_doc_tok and _DOC_TOKEN_RE.match(note_doc_tok):
+                    if _budget_exceeded():
+                        _record_budget_note("notes")
+                        if not rec.get("transcript"):
+                            rec["_partial_error"] = "wall_budget_reached"
+                        for rem_mid in ordered_ids[idx_m + 1 :]:
+                            rem_rec = records_by_id[rem_mid]
+                            if _safe_str(rem_rec.get("note_id"), 128) and not rem_rec.get("transcript"):
+                                rem_rec["_partial_error"] = "wall_budget_reached"
+                        break
                     d_rc, d_out, d_err = _run_lark_cli(
                         [
                             "docs",
@@ -1234,7 +1401,7 @@ def _fetch_live_meetings(
                             "--format",
                             "json",
                         ],
-                        timeout_s=20.0,
+                        timeout_s=_capped_timeout(20.0),
                     )
                     if d_rc == 0 and d_out.strip():
                         md_body, doc_title = _extract_doc_fetch_result(d_out)
@@ -1249,6 +1416,14 @@ def _fetch_live_meetings(
 
                 # Route transcript strictly by `note_display_type` (never infer unified from empty token)
                 if include_transcript and not rec.get("transcript") and not rec.get("transcript_revoked"):
+                    if _budget_exceeded():
+                        _record_budget_note("notes")
+                        rec["_partial_error"] = "wall_budget_reached"
+                        for rem_mid in ordered_ids[idx_m + 1 :]:
+                            rem_rec = records_by_id[rem_mid]
+                            if _safe_str(rem_rec.get("note_id"), 128) and not rem_rec.get("transcript"):
+                                rem_rec["_partial_error"] = "wall_budget_reached"
+                        break
                     if display_type == "unified":
                         (tmp_dir / "notes_out").mkdir(exist_ok=True)
                         rel_out = f"notes_out/{sha256_text(note_id)[:12]}.txt"
@@ -1266,7 +1441,7 @@ def _fetch_live_meetings(
                                 rel_out,
                                 "--overwrite",
                             ],
-                            timeout_s=25.0,
+                            timeout_s=_capped_timeout(25.0),
                             cwd=tmp_dir,
                         )
                         if t_rc == 0:
@@ -1284,6 +1459,7 @@ def _fetch_live_meetings(
                             reason = _classify_cli_error(t_rc, t_out, t_err)
                             if f"note_transcript_skipped({reason})" not in notes:
                                 notes.append(f"note_transcript_skipped({reason})")
+                            rec["_partial_error"] = f"note_transcript:{reason}"
                     else:
                         verb_tok = _safe_str(rec.get("verbatim_doc_token"), 128)
                         if verb_tok and _DOC_TOKEN_RE.match(verb_tok):
@@ -1300,7 +1476,7 @@ def _fetch_live_meetings(
                                     "--format",
                                     "json",
                                 ],
-                                timeout_s=20.0,
+                                timeout_s=_capped_timeout(20.0),
                             )
                             if v_rc == 0 and v_out.strip():
                                 vb, _ = _extract_doc_fetch_result(v_out)
@@ -1311,6 +1487,7 @@ def _fetch_live_meetings(
                                 reason = _classify_cli_error(v_rc, v_out, v_err)
                                 if f"verbatim_fetch_skipped({reason})" not in notes:
                                     notes.append(f"verbatim_fetch_skipped({reason})")
+                                rec["_partial_error"] = f"verbatim_fetch:{reason}"
 
     return [records_by_id[mid] for mid in ordered_ids], auth_required
 
@@ -1427,18 +1604,17 @@ def main() -> int:
             revoked_count += 1
             continue
 
-        # A partial result is not a deletion, even if a previous installation
-        # or an evicted checkpoint owns the last good transcript.
-        partial = m_state == "transient_error" or any(n.startswith((
-            "vc_detail_skipped(", "minutes_detail_skipped(", "verbatim_fetch_skipped(",
-            "note_detail_skipped(", "note_transcript_skipped(",
-        )) for n in notes)
+        # Scope partial-failure preservation strictly to the failing meeting so one
+        # meeting's note/detail error never drops unrelated transcriptless meetings.
+        rec_partial_err = str(rec.get("_partial_error") or "")
+        partial = m_state == "transient_error" or bool(rec_partial_err)
         if not has_tr and (partial or mid in delivered_transcripts):
             if mid:
                 prev_retry = pending_minutes_retry.get(mid) or {}
+                retry_reason = m_err if m_state == "transient_error" else (rec_partial_err or "transcript_missing")
                 pending_minutes_retry[mid] = {
                     "minute_token": mtok or _safe_str(prev_retry.get("minute_token"), 128),
-                    "reason": m_err,
+                    "reason": retry_reason,
                     "attempts": int(prev_retry.get("attempts") or 0) + 1,
                     "last_attempt_ms": now,
                 }

@@ -45,7 +45,10 @@ _REPORTER = "automation"
 TTL_24H_MS = 24 * 3600 * 1000
 TTL_72H_MS = 72 * 3600 * 1000
 TTL_14D_MS = 336 * 3600 * 1000
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_DEPLOY_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_VERCEL_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_ASC_APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ISSUE_KEY_RE = re.compile(r"\b([A-Z]{2,8}-\d{1,6})\b")
 
 _ASC_READY_STATES = frozenset({"READY_FOR_SALE", "READY_FOR_DISTRIBUTION"})
@@ -704,8 +707,13 @@ def _query_github_deployments(repos: Sequence[str], max_repos: int) -> Tuple[Lis
             if not isinstance(dep, dict) or dep.get("id") is None:
                 continue
             dep_id = dep["id"]
+            dep_id_str = str(dep_id).strip()
+            if not _DEPLOY_ID_RE.match(dep_id_str):
+                if "github_deployment_invalid_id" not in local_notes:
+                    local_notes.append("github_deployment_invalid_id")
+                continue
             rc_st, out_st, err_st = run_cmd_safe(
-                ["gh", "api", f"repos/{repo}/deployments/{dep_id}/statuses?per_page=1"],
+                ["gh", "api", f"repos/{repo}/deployments/{dep_id_str}/statuses?per_page=1"],
                 timeout_s=10.0,
             )
             if rc_st != 0:
@@ -762,14 +770,23 @@ def _query_vercel_deployments(projects: Sequence[str] = ()) -> Tuple[List[Dict[s
     if not shutil.which("vercel"):
         return [], ["vercel_cli_not_installed"]
 
-    targets = [str(p).strip() for p in projects if str(p).strip()][:10]
+    raw_targets = [str(p).strip() for p in projects if str(p).strip()][:10]
+    targets: List[str] = []
+    notes: List[str] = []
+    for proj in raw_targets:
+        if not _VERCEL_PROJECT_RE.match(proj) or ".." in proj:
+            if "vercel_invalid_project" not in notes:
+                notes.append("vercel_invalid_project")
+            continue
+        targets.append(proj)
+    if raw_targets and not targets:
+        return [], notes
     cmd_batches = (
         [["vercel", "ls", proj, "--format", "json", "--non-interactive"] for proj in targets]
         if targets
         else [["vercel", "ls", "--format", "json", "--non-interactive"]]
     )
     items: List[Dict[str, Any]] = []
-    notes: List[str] = []
     for cmd in cmd_batches:
         rc, out, err = run_cmd_safe(cmd, timeout_s=15.0)
         if rc != 0:
@@ -1053,12 +1070,17 @@ def _query_appstore_connect(explicit_apps: Sequence[str] = ()) -> Tuple[List[Dic
 
     results: List[Dict[str, Any]] = []
     for app_id, app_name, bundle_id in app_targets:
+        clean_app_id = str(app_id or "").strip()
+        if not _ASC_APP_ID_RE.match(clean_app_id) or ".." in clean_app_id:
+            if "asc_invalid_app_id" not in notes:
+                notes.append("asc_invalid_app_id")
+            continue
         rc_s, out_s, err_s = run_cmd_safe(
             [
                 "asc",
                 "status",
                 "--app",
-                app_id,
+                clean_app_id,
                 "--include",
                 "app,appstore,builds,testflight,submission,review",
                 "--output",

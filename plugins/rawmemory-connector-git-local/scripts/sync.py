@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -38,6 +39,7 @@ DEFAULT_PRIVACY = "local_only"
 TTL_7D_MS = 168 * 3600 * 1000
 TTL_14D_MS = 336 * 3600 * 1000
 TTL_30D_MS = 30 * 86400 * 1000
+REV_LIST_MAX_COUNT = 2000
 
 _SKIP_SCAN_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".pytest_cache"})
 _ISSUE_KEY_RE = re.compile(r"\b([A-Z]{2,8}-\d{1,6})\b")
@@ -50,7 +52,11 @@ _NON_ISSUE_BRANCH_PREFIXES = frozenset(
         "SSL", "SSH", "TCP", "UDP", "DNS", "IP", "IPV", "MAC", "IOS", "ARM",
     }
 )
-_REMOTE_SLUG_RE = re.compile(r"(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.I)
+_SUPPORTED_REMOTE_HOSTS = frozenset({"github.com", "gitlab.com", "bitbucket.org", "codeberg.org"})
+_REMOTE_SLUG_RE = re.compile(
+    r"(github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+    re.I,
+)
 _PRERELEASE_RE = re.compile(r"(?:[-._+])(?:alpha|beta|rc|pre|preview|dev|canary)(?:\b|[0-9._-])", re.I)
 _STAT_FILES_RE = re.compile(r"(\d+)\s+files?\s+changed")
 _STAT_INS_RE = re.compile(r"(\d+)\s+insertions?\(\+\)")
@@ -77,17 +83,63 @@ def parse_project_map(raw: Any) -> Dict[str, str]:
     return mapping
 
 
-def normalize_remote_repo(raw_url: str) -> str:
-    """Extract credential-free `owner/repo` from HTTPS or SSH git remote URL."""
+def parse_remote_repo(raw_url: str) -> Tuple[str, str]:
+    """Extract credential-free `(host, owner/repo)` from HTTPS or SSH git remote URL."""
     s = str(raw_url or "").strip()
     if not s:
-        return ""
+        return "", ""
     # Strip any embedded userinfo (https://user:pass@host/...)
     s = re.sub(r"^(https?://)[^/@\s]+@", r"\1", s)
     match = _REMOTE_SLUG_RE.search(s)
     if match:
-        return match.group(1).removesuffix(".git")
-    return ""
+        return match.group(1).lower(), match.group(2).removesuffix(".git")
+    return "", ""
+
+
+def normalize_remote_repo(raw_url: str) -> str:
+    """Extract credential-free `owner/repo` from HTTPS or SSH git remote URL."""
+    return parse_remote_repo(raw_url)[1]
+
+
+def _build_remote_locator(remote_host: str, remote_repo: str, kind: str, ref: str) -> Optional[str]:
+    """Build a host-accurate web locator for GitHub, GitLab, Bitbucket, or Codeberg remotes."""
+    repo = str(remote_repo or "").strip()
+    clean_ref = str(ref or "").strip()
+    if not repo or not clean_ref:
+        return None
+    host = str(remote_host or "github.com").strip().lower()
+    if host not in _SUPPORTED_REMOTE_HOSTS:
+        return None
+    enc_ref = urllib.parse.quote(clean_ref, safe="/")
+    if host == "gitlab.com":
+        if kind == "tree":
+            return f"https://gitlab.com/{repo}/-/tree/{enc_ref}"
+        if kind == "commit":
+            return f"https://gitlab.com/{repo}/-/commit/{enc_ref}"
+        if kind == "tag":
+            return f"https://gitlab.com/{repo}/-/tags/{enc_ref}"
+    elif host == "bitbucket.org":
+        if kind == "tree":
+            return f"https://bitbucket.org/{repo}/src/{enc_ref}"
+        if kind == "commit":
+            return f"https://bitbucket.org/{repo}/commits/{enc_ref}"
+        if kind == "tag":
+            return f"https://bitbucket.org/{repo}/src/{enc_ref}"
+    elif host == "codeberg.org":
+        if kind == "tree":
+            return f"https://codeberg.org/{repo}/src/branch/{enc_ref}"
+        if kind == "commit":
+            return f"https://codeberg.org/{repo}/commit/{enc_ref}"
+        if kind == "tag":
+            return f"https://codeberg.org/{repo}/releases/tag/{enc_ref}"
+    else:
+        if kind == "tree":
+            return f"https://github.com/{repo}/tree/{enc_ref}"
+        if kind == "commit":
+            return f"https://github.com/{repo}/commit/{enc_ref}"
+        if kind == "tag":
+            return f"https://github.com/{repo}/releases/tag/{enc_ref}"
+    return None
 
 
 def _resolve_project_hint(project_map: Dict[str, str], *, remote_repo: str, repo_name: str) -> str:
@@ -126,7 +178,10 @@ def _extract_issue_anchors(*texts: str, branch: str = "", explicit_keys: Sequenc
 
 
 def _git(repo_dir: Path, args: Sequence[str], timeout_s: float = 5.0) -> Tuple[int, str, str]:
-    return run_cmd_safe(["git", "--no-optional-locks", "-C", str(repo_dir), *args], timeout_s=timeout_s)
+    return run_cmd_safe(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo_dir), *args],
+        timeout_s=timeout_s,
+    )
 
 
 def _is_home_dir(path: Path) -> bool:
@@ -317,7 +372,7 @@ def inspect_local_repo(
     inspect_notes: List[str] = []
 
     rc_rem, rem_out, _ = _git(top_path, ["remote", "get-url", "origin"])
-    remote_repo = normalize_remote_repo(rem_out.strip()) if rc_rem == 0 else ""
+    remote_host, remote_repo = parse_remote_repo(rem_out.strip()) if rc_rem == 0 else ("", "")
     default_branch = _detect_default_branch(top_path)
 
     orca_map = orca_by_path or {}
@@ -414,19 +469,28 @@ def inspect_local_repo(
         rc_rem_refs, rem_refs_out, _ = _git(top_path, ["for-each-ref", "--count=1", "refs/remotes/origin"])
         has_remote_refs = rc_rem_refs == 0 and bool(rem_refs_out.strip())
         if has_remote_refs:
-            rc_unp, unp_out, _ = _git(top_path, ["rev-list", "--branches", "--tags", "--not", "--remotes=origin"])
+            rev_cap = max(REV_LIST_MAX_COUNT, max_commits * 20)
+            rc_unp, unp_out, _ = _git(
+                top_path,
+                ["rev-list", f"--max-count={rev_cap + 1}", "--branches", "--tags", "--not", "--remotes=origin"],
+            )
             if rc_unp == 0:
-                unpushed_checked = True
-                unpushed_shas = {ln.strip() for ln in unp_out.splitlines() if ln.strip()}
+                unp_lines = [ln.strip() for ln in unp_out.splitlines() if ln.strip()]
+                if len(unp_lines) <= rev_cap:
+                    unpushed_checked = True
+                    unpushed_shas = set(unp_lines)
             remote_default_ref = f"refs/remotes/origin/{default_branch}"
             rc_def_ref, _, _ = _git(top_path, ["show-ref", "--verify", "--quiet", remote_default_ref])
             if rc_def_ref == 0:
                 rc_non_def, non_def_out, _ = _git(
-                    top_path, ["rev-list", "--branches", "--tags", "--not", remote_default_ref]
+                    top_path,
+                    ["rev-list", f"--max-count={rev_cap + 1}", "--branches", "--tags", "--not", remote_default_ref],
                 )
                 if rc_non_def == 0:
-                    default_branch_checked = True
-                    not_on_default_shas = {ln.strip() for ln in non_def_out.splitlines() if ln.strip()}
+                    non_def_lines = [ln.strip() for ln in non_def_out.splitlines() if ln.strip()]
+                    if len(non_def_lines) <= rev_cap:
+                        default_branch_checked = True
+                        not_on_default_shas = set(non_def_lines)
 
     commits: List[Dict[str, Any]] = []
     if sync_commits:
@@ -511,6 +575,7 @@ def inspect_local_repo(
 
     return {
         "repo_name": repo_name,
+        "remote_host": remote_host,
         "remote_repo": remote_repo,
         "default_branch": default_branch,
         "worktrees": worktrees,
@@ -533,6 +598,7 @@ def build_repo_events(
     pmap = project_map or {}
 
     repo_name = str(repo_snapshot.get("repo_name") or "").strip()
+    remote_host = str(repo_snapshot.get("remote_host") or "").strip().lower()
     remote_repo = str(repo_snapshot.get("remote_repo") or "").strip()
     default_branch = str(repo_snapshot.get("default_branch") or "main").strip()
     if not repo_name and not remote_repo:
@@ -647,7 +713,7 @@ def build_repo_events(
                     "linked_pr_url": linked_pr_url or None,
                 },
                 anchors=anchors,
-                locator=linked_pr_url or (f"https://github.com/{remote_repo}/tree/{branch}" if remote_repo else None),
+                locator=linked_pr_url or _build_remote_locator(remote_host, remote_repo, "tree", branch),
                 content_hash_extra={
                     "branch": branch,
                     "head_sha": short_sha,
@@ -733,7 +799,7 @@ def build_repo_events(
                     "refs": refs,
                 },
                 anchors=anchors,
-                locator=f"https://github.com/{remote_repo}/commit/{sha}" if (remote_repo and pushed) else None,
+                locator=_build_remote_locator(remote_host, remote_repo, "commit", sha) if pushed else None,
                 content_hash_extra={
                     "sha": short_sha,
                     "pushed": pushed,
@@ -810,7 +876,7 @@ def build_repo_events(
                     "local_tag_only": True,
                 },
                 anchors=anchors,
-                locator=f"https://github.com/{remote_repo}/releases/tag/{tag}" if (remote_repo and pushed) else None,
+                locator=_build_remote_locator(remote_host, remote_repo, "tag", tag) if pushed else None,
                 content_hash_extra={
                     "tag": tag,
                     "sha": short_sha,

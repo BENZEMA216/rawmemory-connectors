@@ -21,6 +21,7 @@ v2 Context Contract (`consumption_mode: hybrid`, `default_ttl_hours: 336`):
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
+    _NoRedirects,
     is_low_signal_empty,
     iter_files_limited,
     now_ms,
@@ -772,13 +774,18 @@ def _query_linear_api_env(
         },
         method="POST",
     )
+    opener = urllib.request.build_opener(_NoRedirects())
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
+            if not 200 <= getattr(resp, "status", 200) < 300:
+                return None, "unavailable"
             raw = resp.read(4 * 1024 * 1024).decode("utf-8")
             parsed = json.loads(raw)
     except urllib.error.HTTPError as exc:
         code = exc.code
         exc.close()
+        if 300 <= code < 400:
+            return None, "redirect_blocked"
         if code == 401:
             return None, "auth_required"
         if code == 403:
@@ -786,7 +793,7 @@ def _query_linear_api_env(
         if code == 429:
             return None, "rate_limited"
         return None, "unavailable"
-    except (OSError, ValueError):
+    except (OSError, http.client.HTTPException, ValueError):
         return None, "unavailable"
     if not isinstance(parsed, dict) or parsed.get("errors"):
         return None, "invalid_response"
@@ -931,6 +938,8 @@ def main() -> int:
     elif auth_mode == "api_env":
         used_backend = "api_env"
         env_key = str(cfg.get("api_key_env") or "LINEAR_API_KEY").strip()
+        if _ENV_NAME_RE.match(env_key) and not os.environ.get(env_key, "").strip():
+            notes.append("api_env_blocked_by_host_sandbox(use_linear_cli_or_orca_cli)")
         if sync_issues:
             recent_data, err1 = _query_linear_api_env(_RECENT_ISSUES_GQL, {"first": limit}, env_key)
             if err1:

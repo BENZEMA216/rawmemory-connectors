@@ -19,13 +19,15 @@ Upgraded for v2 Context Contract (`consumption_mode: hybrid`, `default_ttl_hours
 from __future__ import annotations
 
 import json
+import random
 import re
 import shutil
 import sys
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
@@ -46,6 +48,10 @@ TTL_72H_MS = 72 * 3600 * 1000
 TTL_14D_MS = 336 * 3600 * 1000
 GH_TRANSIENT_RETRIES = 1
 GH_RETRY_BACKOFF_S = 0.4
+GH_SEARCH_MAX_CONCURRENCY = 1
+GH_SECONDARY_RATE_LIMIT_BACKOFF_S = 1.0
+GH_SECONDARY_RATE_LIMIT_JITTER_S = 0.5
+_FEED_KEYS = frozenset({"prs", "reviewed_prs", "issues", "commits", "stars", "workflow_runs", "releases"})
 CLOSED_STATES = frozenset({"closed", "merged"})
 _GH_AUTH_ERROR_MARKERS = (
     "gh auth login",
@@ -813,6 +819,8 @@ def _classify_gh_error(rc: int, err: str) -> Tuple[str, bool]:
         return "unavailable", False
     if rc == 124:
         return "timeout", False
+    if "secondary rate limit" in error or "abuse detection" in error:
+        return "rate_limited", True
     if "rate limit" in error or "http 429" in error:
         return "rate_limited", False
     if rc == 4 or any(s in error for s in _GH_AUTH_ERROR_MARKERS):
@@ -833,6 +841,7 @@ def _gh_json(
     timeout_s: float = 15.0,
     *,
     executor: Any = None,
+    semaphore: Optional[threading.Semaphore] = None,
     list_key: Optional[str] = None,
     allow_not_found: bool = False,
     max_retries: Optional[int] = None,
@@ -844,6 +853,7 @@ def _gh_json(
             _gh_json,
             args,
             timeout_s,
+            semaphore=semaphore,
             list_key=list_key,
             allow_not_found=allow_not_found,
             max_retries=max_retries,
@@ -852,13 +862,23 @@ def _gh_json(
     retries = GH_TRANSIENT_RETRIES if max_retries is None else max(0, int(max_retries))
     backoff = GH_RETRY_BACKOFF_S if retry_backoff_s is None else max(0.0, float(retry_backoff_s))
     for attempt in range(retries + 1):
-        rc, out, err = run_cmd_safe(["gh", *args], timeout_s=timeout_s)
+        if semaphore is not None:
+            with semaphore:
+                rc, out, err = run_cmd_safe(["gh", *args], timeout_s=timeout_s)
+        else:
+            rc, out, err = run_cmd_safe(["gh", *args], timeout_s=timeout_s)
         if rc != 0:
             if allow_not_found and "http 404" in (err or "").lower():
                 return []
             code, retryable = _classify_gh_error(rc, err)
             if retryable and attempt < retries:
-                if backoff > 0:
+                if code == "rate_limited":
+                    wait_s = max(0.0, float(GH_SECONDARY_RATE_LIMIT_BACKOFF_S)) + random.uniform(
+                        0.0, max(0.0, float(GH_SECONDARY_RATE_LIMIT_JITTER_S))
+                    )
+                    if wait_s > 0:
+                        time.sleep(wait_s)
+                elif backoff > 0:
                     time.sleep(backoff)
                 continue
             return code
@@ -973,6 +993,18 @@ def main() -> int:
         if isinstance(known_stars, dict)
         else {}
     )
+    prev_feed_sync = checkpoint.get("feed_sync_ms")
+    feed_sync_ms: Dict[str, int] = (
+        {
+            k: v
+            for k, v in prev_feed_sync.items()
+            if isinstance(k, str) and k in _FEED_KEYS and type(v) is int and v > 0
+        }
+        if isinstance(prev_feed_sync, dict)
+        else {}
+    )
+    healthy_feeds: Set[str] = set()
+    failed_feeds: Set[str] = set()
     counts = {
         "prs": 0,
         "reviewed_prs": 0,
@@ -1036,8 +1068,18 @@ def main() -> int:
     discovered_repos: List[str] = []
     pushed_repos: List[Dict[str, Any]] = []
 
-    with ThreadPoolExecutor(max_workers=max(1, min(6, len(queries) or 1))) as pool:
-        pending = {name: _gh_json(args, executor=pool) for name, args in queries.items()}
+    # Throttle GitHub Search API calls (<=2, default serialized=1) to avoid secondary search
+    # concurrency limits, while non-search REST calls (`stars`, `active_repos`) run concurrently.
+    search_sem = threading.Semaphore(max(1, min(2, int(GH_SEARCH_MAX_CONCURRENCY))))
+    with ThreadPoolExecutor(max_workers=max(1, min(3, len(queries) or 1))) as pool:
+        pending = {
+            name: _gh_json(
+                args,
+                executor=pool,
+                semaphore=search_sem if (args and args[0] == "search") else None,
+            )
+            for name, args in queries.items()
+        }
 
     # Resolve in query order so authored PRs always win over duplicate reviews.
     seen_pr_ids: set = set()
@@ -1045,10 +1087,12 @@ def main() -> int:
         rows = result.result() if isinstance(result, Future) else result
         if not isinstance(rows, list):
             notes.append(f"{name}_{rows or 'unavailable'}")
+            failed_feeds.add(name)
             continue
         if name == "active_repos":
             pushed_repos = rows
             continue
+        healthy_feeds.add(name)
         if name in {"prs", "reviewed_prs"}:
             role = "authored" if name == "prs" else "reviewed"
             evs = []
@@ -1082,7 +1126,7 @@ def main() -> int:
         target_repos = _select_target_repos(configured_repos, discovered_repos, pushed_repos, max_repos)
         per_repo_limit = min(10, limit)
         repo_tasks: List[tuple] = []
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             for repo in target_repos:
                 if want_workflows:
                     repo_tasks.append(
@@ -1113,6 +1157,7 @@ def main() -> int:
         for kind_key, repo, fut in repo_tasks:
             rows = fut.result() if isinstance(fut, Future) else fut
             if not isinstance(rows, list):
+                failed_feeds.add(kind_key)
                 code = f"{kind_key}_{rows or 'unavailable'}"
                 if code not in notes:
                     notes.append(code)
@@ -1124,6 +1169,13 @@ def main() -> int:
             events.extend(evs)
             counts[kind_key] += len(evs)
 
+        repos_ready = bool(configured_repos) or ("active_repos" not in failed_feeds)
+        if want_workflows and repos_ready and "workflow_runs" not in failed_feeds:
+            healthy_feeds.add("workflow_runs")
+        if want_releases and repos_ready and "releases" not in failed_feeds:
+            healthy_feeds.add("releases")
+
+    pre_truncation_counts = dict(counts)
     submitted_events, page_after = rt.bounded_page(events, checkpoint)
     truncated_count = 0
     if len(events) > rt.rate_cap:
@@ -1153,10 +1205,15 @@ def main() -> int:
                 for ev in submitted_events if ev["kind"] == "star"}
         star_times = {k: v for k, v in star_times.items() if k in (known_stars or {}) or k in sent}
     ingest = rt.post_events(submitted_events)
+    sync_now = now_ms()
+    for feed in sorted(healthy_feeds - failed_feeds):
+        if feed in _FEED_KEYS and (not page_after or counts.get(feed, 0) == pre_truncation_counts.get(feed, 0)):
+            feed_sync_ms[feed] = sync_now
     rt.save_checkpoint(
         {
             "page_after": page_after,
-            "last_sync_ms": checkpoint.get("last_sync_ms", 0) if hard_notes or page_after else now_ms(),
+            "last_sync_ms": checkpoint.get("last_sync_ms", 0) if hard_notes or page_after else sync_now,
+            "feed_sync_ms": feed_sync_ms,
             "counts": counts,
             "star_times": dict(sorted(star_times.items(), key=lambda p: -p[1])[:1000]),
         }
