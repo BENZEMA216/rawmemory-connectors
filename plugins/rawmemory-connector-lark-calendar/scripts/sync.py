@@ -17,6 +17,7 @@ TTL expiration semantics:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -575,6 +576,9 @@ def main() -> int:
             notes=["未找到 lark-cli；请安装并运行 `lark-cli auth login` 后重试。"],
         )
         return 0
+    os.environ.setdefault("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1")
+    os.environ.setdefault("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1")
+    os.environ.setdefault("LARK_CLI_NO_PROXY_WARN", "1")
 
     try:
         days_back = max(1, min(90, int(str(cfg.get("days_back") or "14").strip())))
@@ -632,6 +636,9 @@ def main() -> int:
         for cid in cal_ids:
             if auth_needed:
                 break
+            if cid != "primary" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}", cid):
+                notes.append("calendar_skipped(invalid_id)")
+                continue
             cal_items: List[Dict[str, Any]] = []
             agenda_complete = True
             page_token = ""
@@ -657,6 +664,10 @@ def main() -> int:
                 if cid != "primary":
                     cmd.extend(["--calendar-id", cid])
                 if page_token:
+                    if page_token.startswith("-") or len(page_token) > 512 or any(ord(c) <= 32 or ord(c) >= 127 for c in page_token):
+                        agenda_complete = False
+                        notes.append("calendar_incomplete(invalid_page_token)")
+                        break
                     cmd.extend(["--page-token", page_token])
                 rc, out, err = run_cmd_safe(cmd, timeout_s=20.0)
                 parsed_cal = _parse_cli_json(out)

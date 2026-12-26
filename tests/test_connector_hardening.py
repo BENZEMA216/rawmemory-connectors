@@ -77,7 +77,8 @@ class HardeningTests(unittest.TestCase):
         cmd = [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'\\xff'); sys.stdout.buffer.write(sys.stdin.buffer.read())"]
         rc, out, _ = self.sdk.run_cmd_safe(cmd, stdin_text="\ufeff测试")
         self.assertEqual((rc, out), (0, "测试"))
-        self.assertEqual(self.sdk.run_cmd_safe([*cmd[:2], "import sys; sys.stdout.buffer.write(b'\\xff')"])[0], 65)
+        rc_bad, out_bad, _ = self.sdk.run_cmd_safe([*cmd[:2], "import sys; sys.stdout.buffer.write(b'ok\\xff')"])
+        self.assertEqual((rc_bad, out_bad), (0, "ok\ufffd"))
 
     @unittest.skipUnless(sys.platform == "darwin", "synthetic JXA stubs use macOS")
     def test_calendar_jxa_older_master_null_and_throwing_optional_properties(self):
@@ -178,21 +179,34 @@ class HardeningTests(unittest.TestCase):
         gh = plugin("github")
         manifest = json.loads((Path(gh.__file__).parents[1] / "manifest.json").read_text(encoding="utf-8"))
         self.assertNotIn("github_discussions", manifest["capabilities"])  # fixture builder only
-        barrier = threading.Barrier(4, timeout=5)
+        in_flight_search = 0
+        max_search_concurrency = 0
+        lock = threading.Lock()
         item = {"title": "Release plan", "repository": {"nameWithOwner": "fixture/work"}, "number": 1}
         def cli(args, **kwargs):
-            barrier.wait()
-            if "prs" in args:
-                return 0, json.dumps([item]), ""
-            if "issues" in args:
-                return 1, "", "HTTP 401: Bad credentials untrusted"
-            return 1, "", "HTTP 403 API rate limit exceeded untrusted"
+            nonlocal in_flight_search, max_search_concurrency
+            is_search = len(args) > 1 and args[1] == "search"
+            if is_search:
+                with lock:
+                    in_flight_search += 1
+                    max_search_concurrency = max(max_search_concurrency, in_flight_search)
+            try:
+                if "prs" in args:
+                    return 0, json.dumps([item]), ""
+                if "issues" in args:
+                    return 1, "", "HTTP 401: Bad credentials untrusted"
+                return 1, "", "HTTP 403 API rate limit exceeded untrusted"
+            finally:
+                if is_search:
+                    with lock:
+                        in_flight_search -= 1
 
         with mock.patch.object(gh.shutil, "which", return_value="stub"), \
                 mock.patch.object(gh, "run_cmd_safe", side_effect=cli):
             gh_opts = dict(sync_commits=False, sync_workflows=False, sync_releases=False)
             report, events = self.run_sync(gh, **gh_opts)
             _, retry = self.run_sync(gh, **gh_opts)
+        self.assertLessEqual(max_search_concurrency, gh.GH_SEARCH_MAX_CONCURRENCY)
         self.assertEqual(report["status"], "degraded")
         self.assertEqual(report["notes"], ["issues_auth_required", "stars_rate_limited"])
         self.assertEqual(len(events), 1)
@@ -200,6 +214,10 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(events[0]["provenance"], retry[0]["provenance"])
         state = json.loads((self.root / "state/checkpoint.json").read_text())
         self.assertEqual(state["last_sync_ms"], 0)
+        self.assertGreater(state["feed_sync_ms"]["prs"], 0)
+        self.assertGreater(state["feed_sync_ms"]["reviewed_prs"], 0)
+        self.assertNotIn("issues", state["feed_sync_ms"])
+        self.assertNotIn("stars", state["feed_sync_ms"])
         self.assertNotIn("fixture/work", json.dumps(state))
         for rc, out, reason in [(124, "", "timeout"), (0, "[null]", "invalid_response")]:
             with mock.patch.object(gh.shutil, "which", return_value="stub"), \

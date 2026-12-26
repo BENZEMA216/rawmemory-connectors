@@ -38,6 +38,11 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ALLOWED_PRIVACY_TIERS = frozenset({"local_only", "redacted", "shareable"})
 VALID_SIGNAL_HINTS = frozenset({"high", "normal", "low"})
+SF_DATALESS = 0x40000000  # macOS APFS / FileProvider cloud-evicted placeholder
+MAX_CONFIG_BYTES = 1024 * 1024  # 1 MiB
+MAX_MANIFEST_BYTES = 1024 * 1024  # 1 MiB
+MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_PAUSE_BYTES = 16384  # 16 KiB
 
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{.*?\}\}|<%.*?%>|\[\[?\s*\]?\]", re.DOTALL)
 _EMPTY_CHECKBOX_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s*(?:\[[ xX]?\]\s*)?$")
@@ -173,16 +178,22 @@ def _loopback_endpoint(base: str) -> str:
     raise RuntimeError("Connector output requires a loopback Workbench URL")
 
 
+def is_cloud_dataless(st: os.stat_result) -> bool:
+    """Detect macOS iCloud / FileProvider evicted placeholder files whose read blocks."""
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    if st.st_size > 0 and getattr(st, "st_blocks", 1) == 0:
+        return True
+    return False
+
+
 def _paused(path: Path) -> bool:
     try:
-        if path.is_symlink():
-            return True
-        if path.stat().st_size > 16384:
-            return True
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return False
-    except (ValueError, OSError):
+        raw = _read_regular(path, max_bytes=MAX_PAUSE_BYTES)
+        if raw is None:
+            return False
+        state = json.loads(raw.decode("utf-8"))
+    except (ValueError, OSError, RuntimeError):
         return True
     if not isinstance(state, dict) or type(state.get("paused", False)) is not bool:
         return True
@@ -194,16 +205,24 @@ def _paused(path: Path) -> bool:
     return bool(state.get("paused") and (state.get("until_ms") is None or state["until_ms"] > now_ms()))
 
 
-def _read_regular(path: Path) -> Optional[bytes]:
-    """Missing is distinct from unsafe or unreadable configuration."""
+def _read_regular(path: Path, max_bytes: int = MAX_CHECKPOINT_BYTES) -> Optional[bytes]:
+    """Missing is distinct from unsafe, oversized, or unreadable configuration."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 raise RuntimeError("Not a regular connector state file")
+            if is_cloud_dataless(st):
+                raise RuntimeError("Connector state file is cloud-evicted")
+            if st.st_size > max_bytes:
+                raise RuntimeError("Connector state file exceeds size limit")
             with os.fdopen(fd, "rb", closefd=False) as fh:
-                return fh.read()
+                data = fh.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise RuntimeError("Connector state file exceeds size limit")
+            return data
         finally:
             os.close(fd)
     except FileNotFoundError:
@@ -212,10 +231,10 @@ def _read_regular(path: Path) -> Optional[bytes]:
         raise RuntimeError("Cannot read connector state") from None
 
 
-def backup_invalid(path: Path) -> Optional[str]:
+def backup_invalid(path: Path, *, max_bytes: int = MAX_CHECKPOINT_BYTES) -> Optional[str]:
     """Preserve evidence once per version, without replacing the fail-closed original."""
     try:
-        data = _read_regular(path)
+        data = _read_regular(path, max_bytes=max_bytes)
         if data is None:
             return None
         copy = path.with_name(f"{path.name}.corrupt-{path.stat().st_mtime_ns}")
@@ -233,8 +252,8 @@ def backup_invalid(path: Path) -> Optional[str]:
         return None
 
 
-def read_state(path: Path) -> Dict[str, Any]:
-    data = _read_regular(path)
+def read_state(path: Path, *, max_bytes: int = MAX_CHECKPOINT_BYTES) -> Dict[str, Any]:
+    data = _read_regular(path, max_bytes=max_bytes)
     if data is None:
         return {}
     try:
@@ -243,7 +262,7 @@ def read_state(path: Path) -> Dict[str, Any]:
             return raw
     except (ValueError, RecursionError):
         pass
-    backup_invalid(path)
+    backup_invalid(path, max_bytes=max_bytes)
     raise RuntimeError("Invalid connector state")
 
 
@@ -297,9 +316,10 @@ class PluginRuntime:
         self.max_body_chars = 120000
         self.rate_cap = 10000
         manifest_path = self.plugin_dir / "manifest.json"
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if manifest.get("id") == plugin_id and manifest.get("schema_version") == 2:
+        raw_manifest = _read_regular(manifest_path, max_bytes=MAX_MANIFEST_BYTES)
+        if raw_manifest is not None:
+            manifest = json.loads(raw_manifest.decode("utf-8"))
+            if isinstance(manifest, dict) and manifest.get("id") == plugin_id and manifest.get("schema_version") == 2:
                 self.max_body_chars = int(manifest.get("max_body_chars", 32768))
                 self.rate_cap = int(manifest.get("rate_cap_per_sync", 500))
                 if not (512 <= self.max_body_chars <= 262144 and 10 <= self.rate_cap <= 10000):
@@ -317,7 +337,7 @@ class PluginRuntime:
             return env_val if env_val in ALLOWED_PRIVACY_TIERS else "local_only"
         if cfg is None:
             try:
-                cfg = read_state(self.config_path)
+                cfg = read_state(self.config_path, max_bytes=MAX_CONFIG_BYTES)
             except RuntimeError:
                 return "local_only"
         cfg_val = str(cfg.get("default_privacy_override") or "").strip().lower()
@@ -337,14 +357,14 @@ class PluginRuntime:
     def load_config(self, defaults: Dict[str, Any]) -> Dict[str, Any]:
         """Load user plugin config merged on top of safe defaults."""
         merged = dict(defaults)
-        raw = read_state(self.config_path)
+        raw = read_state(self.config_path, max_bytes=MAX_CONFIG_BYTES)
         merged.update({k: v for k, v in raw.items() if v is not None})
         self.privacy_override = self._resolve_privacy_override(merged)
         return merged
 
     def load_checkpoint(self) -> Dict[str, Any]:
         """Only an absent checkpoint starts a new sync."""
-        raw = read_state(self.checkpoint_path)
+        raw = read_state(self.checkpoint_path, max_bytes=MAX_CHECKPOINT_BYTES)
         if "undated" in raw:
             values = raw["undated"]
             if not isinstance(values, dict) or any(type(v) is not int or v <= 0 for v in values.values()):
@@ -649,8 +669,8 @@ def publication_declared(meta: Dict[str, Any]) -> bool:
 
 
 def parse_iso_to_ms(value: Any, fallback_ms: Optional[int] = None) -> int:
-    """Parse ISO-8601 / RFC3339 / epoch seconds or ms into Unix milliseconds."""
-    if value is None or value == "":
+    """Parse ISO-8601 / RFC3339 / YYYYMMDD / epoch seconds or ms into Unix milliseconds."""
+    if value is None or value == "" or isinstance(value, bool):
         return fallback_ms if fallback_ms is not None else now_ms()
     if isinstance(value, (int, float)):
         num = float(value)
@@ -662,9 +682,19 @@ def parse_iso_to_ms(value: Any, fallback_ms: Optional[int] = None) -> int:
     s = str(value).strip()
     if not s:
         return fallback_ms if fallback_ms is not None else now_ms()
-    if s.isdigit():
+    if s.isascii() and s.isdigit():
+        if len(s) == 8:
+            try:
+                dt = datetime.strptime(s, "%Y%m%d").replace(tzinfo=timezone.utc)
+                return int(dt.timestamp() * 1000)
+            except ValueError:
+                pass
         num = int(s)
-        return num if num > 10**11 else num * 1000
+        if num > 10**11:
+            return num
+        if num > 10**8:
+            return num * 1000
+        return fallback_ms if fallback_ms is not None else now_ms()
     try:
         iso = s[:-1] + "+00:00" if s.endswith("Z") else s
         dt = datetime.fromisoformat(iso)
@@ -716,7 +746,11 @@ def run_cmd_safe(
             timeout=timeout_s,
             check=False,
         )
-        return proc.returncode, proc.stdout.decode("utf-8-sig"), proc.stderr.decode("utf-8", errors="replace")
+        return (
+            proc.returncode,
+            proc.stdout.decode("utf-8-sig", errors="replace"),
+            proc.stderr.decode("utf-8", errors="replace"),
+        )
     except UnicodeError:
         return 65, "", "invalid command encoding"
     except subprocess.TimeoutExpired:
@@ -728,19 +762,28 @@ def run_cmd_safe(
 
 
 def iter_files_limited(root: Path, suffixes: Sequence[str], max_files: int = 500) -> Iterable[Path]:
-    """Walk directory safely with suffix filtering and hard cap."""
+    """Walk directory safely with suffix filtering, symlink/dataless skip, and hard cap."""
     suffix_set = {s.lower() for s in suffixes}
     count = 0
-    if root.is_symlink() or not root.is_dir():
+    if max_files <= 0 or root.is_symlink() or not root.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(str(root)):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and not (Path(dirpath) / d).is_symlink()
+        )
         for fname in sorted(filenames):
             if fname.startswith("."):
                 continue
             p = Path(dirpath) / fname
-            if p.suffix.lower() in suffix_set and not p.is_symlink() and p.is_file():
-                yield p
-                count += 1
-                if count >= max_files:
-                    return
+            if p.suffix.lower() not in suffix_set:
+                continue
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or is_cloud_dataless(st):
+                continue
+            yield p
+            count += 1
+            if count >= max_files:
+                return

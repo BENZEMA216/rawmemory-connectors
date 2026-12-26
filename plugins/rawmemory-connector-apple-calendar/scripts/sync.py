@@ -46,6 +46,9 @@ ONE_HOUR_MS = 3600 * 1000
 TWO_HOURS_MS = 2 * 3600 * 1000
 ONE_DAY_MS = 24 * 3600 * 1000
 TTL_14D_MS = 336 * 3600 * 1000
+MAX_CHECKPOINT_FIRST_STARTS = 5000
+MAX_CHECKPOINT_VERSION_UIDS = 5000
+MAX_CHECKPOINT_SLOTS_PER_UID = 64
 
 _CAL_PLACEHOLDER_SUMMARIES = frozenset({"untitled", "new event", "untitled event", "未命名", "新建日程"})
 _REM_PLACEHOLDER_NAMES = frozenset({"untitled", "new reminder", "todo", "tbd", "未命名", "新建提醒"})
@@ -625,15 +628,40 @@ def query_macos_calendar_eventkit(
         function unwrapStr(v) {{
           return v && !v.isNil() ? String(ObjC.unwrap(v)) : "";
         }}
-        function isoNS(d) {{
-          if (!d || d.isNil()) return "";
-          const ms = Number(d.timeIntervalSince1970) * 1000;
-          return isFinite(ms) ? new Date(ms).toISOString() : "";
+        function secNS(d) {{
+          if (!d || d.isNil()) return NaN;
+          const s = Number(d.timeIntervalSince1970);
+          return isFinite(s) ? s : NaN;
         }}
-        const cap = Math.min(total, 500);
-        if (total > cap) incomplete = true;
-        for (let i = 0; i < cap; i++) {{
+        function isoNS(d) {{
+          const s = secNS(d);
+          return isFinite(s) ? new Date(s * 1000).toISOString() : "";
+        }}
+        const recentCutoff = nowSec - 7200;
+        const scanLimit = Math.min(total, 5000);
+        if (total > 500) incomplete = true;
+        const ranked = [];
+        for (let i = 0; i < scanLimit; i++) {{
           const ev = evs.objectAtIndex(i);
+          const sSec = secNS(ev.startDate);
+          if (!isFinite(sSec)) {{ incomplete = true; continue; }}
+          const eSec = secNS(ev.endDate);
+          const effEnd = isFinite(eSec) ? eSec : sSec;
+          ranked.push({{idx: i, start: sSec, upcoming: effEnd >= recentCutoff ? 0 : 1}});
+        }}
+        ranked.sort((a, b) => {{
+          if (a.upcoming !== b.upcoming) return a.upcoming - b.upcoming;
+          if (a.upcoming === 0) {{
+            if (a.start !== b.start) return a.start - b.start;
+          }} else {{
+            if (a.start !== b.start) return b.start - a.start;
+          }}
+          return a.idx - b.idx;
+        }});
+        const chosen = ranked.slice(0, 500);
+        chosen.sort((a, b) => (a.start - b.start) || (a.idx - b.idx));
+        for (let j = 0; j < chosen.length; j++) {{
+          const ev = evs.objectAtIndex(chosen[j].idx);
           const startIso = isoNS(ev.startDate);
           if (!startIso) {{ incomplete = true; continue; }}
           const cal = ev.calendar;
@@ -1395,6 +1423,72 @@ def build_reminder_event(
     )
 
 
+def _prune_calendar_checkpoint_state(
+    first_starts: Dict[str, int],
+    versions: Dict[str, Any],
+    *,
+    active_uids: Set[str],
+    poll_time: int,
+    days_back: int,
+    max_first_starts: int = MAX_CHECKPOINT_FIRST_STARTS,
+    max_version_uids: int = MAX_CHECKPOINT_VERSION_UIDS,
+    max_slots_per_uid: int = MAX_CHECKPOINT_SLOTS_PER_UID,
+) -> Tuple[Dict[str, int], Dict[str, Dict[str, Any]]]:
+    """Prune expired history and cap `first_starts` & `calendar_versions` so checkpoints stay bounded."""
+    cutoff_ms = poll_time - max(days_back + 30, 180) * ONE_DAY_MS
+
+    pruned_versions: Dict[str, Dict[str, Any]] = {}
+    uid_latest_ms: Dict[str, int] = {}
+    for uid_key, raw_slots in versions.items():
+        if not isinstance(uid_key, str) or not uid_key or not isinstance(raw_slots, dict):
+            continue
+        is_active = uid_key in active_uids
+        scored_slots: List[Tuple[int, str, Any]] = []
+        for slot, meta in raw_slots.items():
+            if not isinstance(slot, str) or not slot:
+                continue
+            slot_ts = int(slot) if re.fullmatch(r"[0-9]{1,16}", slot) else 0
+            stamp_ts = (
+                meta[1]
+                if isinstance(meta, list) and len(meta) >= 2 and type(meta[1]) is int
+                else 0
+            )
+            best_ts = max(slot_ts, stamp_ts)
+            if not is_active and best_ts < cutoff_ms:
+                continue
+            scored_slots.append((best_ts, slot, meta))
+        if not scored_slots:
+            continue
+        if len(scored_slots) > max_slots_per_uid:
+            scored_slots.sort(key=lambda item: (-item[0], item[1]))
+            scored_slots = scored_slots[:max_slots_per_uid]
+        pruned_versions[uid_key] = {slot: meta for _, slot, meta in scored_slots}
+        uid_latest_ms[uid_key] = max(item[0] for item in scored_slots)
+
+    if len(pruned_versions) > max_version_uids:
+        keep_v_keys = sorted(
+            pruned_versions.keys(),
+            key=lambda k: (0 if k in active_uids else 1, -uid_latest_ms.get(k, 0), k),
+        )[:max_version_uids]
+        pruned_versions = {k: pruned_versions[k] for k in keep_v_keys}
+
+    pruned_first_starts: Dict[str, int] = {}
+    for uid_key, start_ms in first_starts.items():
+        if not isinstance(uid_key, str) or not uid_key or type(start_ms) is not int or start_ms <= 0:
+            continue
+        if uid_key in active_uids or uid_key in pruned_versions or start_ms >= cutoff_ms:
+            pruned_first_starts[uid_key] = start_ms
+
+    if len(pruned_first_starts) > max_first_starts:
+        keep_fs_keys = sorted(
+            pruned_first_starts.keys(),
+            key=lambda k: (0 if k in active_uids else 1, -pruned_first_starts[k], k),
+        )[:max_first_starts]
+        pruned_first_starts = {k: pruned_first_starts[k] for k in keep_fs_keys}
+
+    return pruned_first_starts, pruned_versions
+
+
 def main() -> int:
     rt = PluginRuntime(PLUGIN_ID, SOURCE_NS, DEFAULT_PRIVACY)
     cfg = rt.load_config(
@@ -1568,6 +1662,18 @@ def main() -> int:
             if uid not in (saved or {}):
                 first_starts.pop(uid, None)
         rem_count = sum(e["kind"] == "reminder" for e in submitted)
+    active_cal_uids = {
+        sha256_text(str((ev.get("context") or {}).get("calendar_event_id") or ""))
+        for ev in events
+        if ev.get("kind") == "calendar_event" and (ev.get("context") or {}).get("calendar_event_id")
+    }
+    first_starts, versions = _prune_calendar_checkpoint_state(
+        first_starts,
+        versions,
+        active_uids=active_cal_uids,
+        poll_time=poll_time,
+        days_back=days_back,
+    )
     ingest = rt.post_events(submitted)
     rt.save_checkpoint(
         {

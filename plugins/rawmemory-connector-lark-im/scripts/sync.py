@@ -791,9 +791,17 @@ def _parse_strict_chat_id_list(raw_cfg: Dict[str, Any], field_name: str) -> Tupl
     return None, f"{field_name}_invalid_type"
 
 
+_SAFE_IM_CLI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _is_safe_im_page_token(value: str) -> bool:
+    return bool(value and len(value) <= 512 and not value.startswith("-") and all(32 < ord(c) < 127 for c in value))
+
+
 def main() -> int:
     os.environ.setdefault("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1")
     os.environ.setdefault("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1")
+    os.environ.setdefault("LARK_CLI_NO_PROXY_WARN", "1")
 
     rt = PluginRuntime(PLUGIN_ID, SOURCE_NS, DEFAULT_PRIVACY)
 
@@ -932,6 +940,9 @@ def main() -> int:
             "json",
         ]
         if chat_page_token:
+            if not _is_safe_im_page_token(chat_page_token):
+                chat_list_notes.append("chat_list_partial(invalid_page_token)")
+                break
             list_cmd.extend(["--page-token", chat_page_token])
         if cfg.get("exclude_muted") is True:
             list_cmd.append("--exclude-muted")
@@ -1023,6 +1034,9 @@ def main() -> int:
         cid = str(chat.get("chat_id") or "").strip()
         if not cid:
             continue
+        if not _SAFE_IM_CLI_ID_RE.match(cid):
+            notes.append("chat_skipped(invalid_id)")
+            continue
 
         cname = str(chat.get("name") or chat.get("chat_name") or cid).strip()
         ctype = str(chat.get("chat_mode") or chat.get("chat_type") or chat.get("type") or "group").strip().lower()
@@ -1071,6 +1085,9 @@ def main() -> int:
                 "json",
             ]
             if page_token:
+                if not _is_safe_im_page_token(page_token):
+                    page_error = "invalid_page_token"
+                    break
                 msg_cmd.extend(["--page-token", page_token])
             if not include_reactions:
                 msg_cmd.append("--no-reactions")
@@ -1111,7 +1128,7 @@ def main() -> int:
                 if thread_fetches >= 10:
                     break
                 tid = str(m.get("thread_id") or "").strip()
-                if tid and tid not in fetched_threads and not m.get("thread_replies"):
+                if tid and _SAFE_IM_CLI_ID_RE.match(tid) and tid not in fetched_threads and not m.get("thread_replies"):
                     fetched_threads.add(tid)
                     thread_fetches += 1
                     t_cmd = [

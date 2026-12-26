@@ -8,7 +8,7 @@
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-linear",
   "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
   "description": "复用本机已授权的 Linear CLI（或 Orca Linear / 本地 JSON 导出），只读增量同步 Issues、Projects 与 Milestones 状态流转到 dev.linear，保留工单编号（如 ENG-101）作为稳定 source_id 与跨源锚点，零硬编码 Token。",
-  "disclaimer": "本插件为社区维护的只读连接器，仅通过用户自行授权的本地 Linear CLI、Orca CLI、显式环境变量或用户手动导出的 JSON 快照读取项目与工单状态，不保存任何 API Key 或凭据，与 Linear Orbit, Inc. 无官方关联。",
+  "disclaimer": "本插件为社区维护的只读连接器，仅通过用户自行授权的本地 Linear CLI、Orca CLI 或用户手动导出的 JSON 快照读取项目与工单状态，不保存任何 API Key 或凭据，与 Linear Orbit, Inc. 无官方关联。",
   "source_namespace": "dev.linear",
   "icon": "tasks",
   "default_privacy": "local_only",
@@ -44,7 +44,6 @@
         { "value": "auto", "label": "自动检测（linear CLI -> orca linear -> 本地导出）" },
         { "value": "linear_cli", "label": "仅本机 linear CLI" },
         { "value": "orca_cli", "label": "仅本机 orca linear CLI" },
-        { "value": "api_env", "label": "官方 GraphQL API（仅从环境变量名读取）" },
         { "value": "export_only", "label": "仅本地 JSON 导出目录" }
       ]
     },
@@ -86,14 +85,6 @@
       "label": "本地 JSON 导出目录（可选）",
       "description": "用于离线或自定义导出的 JSON 快照目录，默认额外扫描 `<data_dir>/inbox/linear`。",
       "default": [],
-      "group": "数据源"
-    },
-    {
-      "key": "api_key_env",
-      "type": "string",
-      "label": "API Key 环境变量名（仅 api_env 模式）",
-      "description": "仅填写环境变量名（默认 LINEAR_API_KEY），严禁直接填入密钥文本。",
-      "default": "LINEAR_API_KEY",
       "group": "数据源"
     },
     {
