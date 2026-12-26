@@ -25,10 +25,13 @@ import http.client
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +46,9 @@ MAX_CONFIG_BYTES = 1024 * 1024  # 1 MiB
 MAX_MANIFEST_BYTES = 1024 * 1024  # 1 MiB
 MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_PAUSE_BYTES = 16384  # 16 KiB
+MAX_CMD_STDOUT_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_CMD_STDERR_BYTES = 1 * 1024 * 1024  # 1 MiB
+REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
 
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{.*?\}\}|<%.*?%>|\[\[?\s*\]?\]", re.DOTALL)
 _EMPTY_CHECKBOX_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s*(?:\[[ xX]?\]\s*)?$")
@@ -80,6 +86,483 @@ _PLACEHOLDER_TITLE_RE = re.compile(
     r"template(?:\s*\d+)?|未命名(?:\s*\d+)?|新建笔记(?:\s*\d+)?|新建文档(?:\s*\d+)?|\d{4}-\d{2}-\d{2})$",
     re.IGNORECASE,
 )
+
+# Linear-time O(N) PEM/PGP private/secret key scanner patterns (Python 3.9+ safe, zero ReDoS).
+_PEM_BEGIN_RE = re.compile(
+    r"-{4,5}[ \t]*BEGIN[ \t]+(?:[A-Z0-9_-]{1,24}[ \t]+){0,6}"
+    r"(?:PRIVATE|SECRET)[ \t]+KEY(?:[ \t]+BLOCK)?[ \t]*-{4,5}",
+    re.IGNORECASE,
+)
+_PEM_ARMOR_HEADER_RE = re.compile(
+    r"^(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset|Subject|Cipher|MAC|KDF|"
+    r"X-[A-Za-z0-9-]{1,24}):[ \t]*[^\r\n]{0,200}$",
+    re.IGNORECASE,
+)
+_PEM_END_LINE_RE = re.compile(r"^-{4,5}[ \t]*END(?:\b|[ \t]).*$", re.IGNORECASE)
+_PEM_END_INLINE_RE = re.compile(
+    r"-{4,5}[ \t]*END(?:[ \t]+(?:[A-Z0-9_-]{1,24}[ \t]+){0,6}"
+    r"(?:PRIVATE|SECRET)[ \t]+KEY(?:[ \t]+BLOCK)?[ \t]*-{4,5}|[^\r\n\"'\\}\]),;`<>]{0,80})",
+    re.IGNORECASE,
+)
+_PEM_B64_TOKEN_RE = re.compile(
+    r"^(?:=[A-Za-z0-9+/]{4}|[A-Za-z0-9+/=_-]{2,}={1,2}|"
+    r"(?=[a-z_-]{0,128}[A-Z0-9+/])[A-Za-z0-9+/=_-]{4,}|[A-Za-z0-9+/=_-]{24,})$"
+)
+_PEM_INLINE_STOP = frozenset(" \t\r\n\"'\\}]),;`<>")
+
+# High-confidence inline secret detectors (most-specific first; Python 3.9+ safe, O(N) bounded).
+# Tuple format: (tag, compiled_regex, value_group_index)
+_INLINE_SECRET_RULES: Tuple[Tuple[str, re.Pattern, int], ...] = (
+    (
+        "anthropic_key",
+        re.compile(r"(?<![A-Za-z0-9_])(sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "openai_key",
+        re.compile(r"(?<![A-Za-z0-9_])(sk-(?:proj-|svcacct-|admin-|live-|test-)?(?!ant-)[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "stripe_key",
+        re.compile(r"(?<![A-Za-z0-9_])((?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "github_pat",
+        re.compile(r"(?<![A-Za-z0-9_])(github_pat_[A-Za-z0-9_]{30,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "github_token",
+        re.compile(r"(?<![A-Za-z0-9_])((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "gitlab_token",
+        re.compile(r"(?<![A-Za-z0-9_])(gl(?:pat|ptt|rt|oas|imt|ft|cbt)-[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "slack_token",
+        re.compile(r"(?<![A-Za-z0-9_])(xox[baprs]-[0-9A-Za-z-]{10,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "aws_key",
+        re.compile(r"(?<![A-Za-z0-9_])((?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "google_api_key",
+        re.compile(r"(?<![A-Za-z0-9_])(AIza[0-9A-Za-z_-]{30,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "linear_api_key",
+        re.compile(r"(?<![A-Za-z0-9_])(lin_api_[A-Za-z0-9]{24,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "supabase_key",
+        re.compile(r"(?<![A-Za-z0-9_])((?:sbp_[A-Za-z0-9_-]{24,}|sb_secret_[A-Za-z0-9_-]{20,}))(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "groq_key",
+        re.compile(r"(?<![A-Za-z0-9_])(gsk_[A-Za-z0-9]{24,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "huggingface_token",
+        re.compile(r"(?<![A-Za-z0-9_])(hf_[A-Za-z0-9]{24,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "perplexity_key",
+        re.compile(r"(?<![A-Za-z0-9_])(pplx-[A-Za-z0-9]{24,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "xai_key",
+        re.compile(r"(?<![A-Za-z0-9_])(xai-[A-Za-z0-9]{24,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "bearer_jwt",
+        re.compile(r"(?<![A-Za-z0-9_])(eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})(?![A-Za-z0-9_-])"),
+        1,
+    ),
+    (
+        "bearer_auth",
+        re.compile(
+            r"((?<![A-Za-z0-9_-])(?:proxy[-_])?authorization[*_`~\"']{0,4}[ \t]{0,8}[:=：][ \t]{0,8}"
+            r"(?:[*_`~\"']{1,4}[ \t]{0,4})?bearer[ \t]{1,8}[*_`~\"']{0,4})"
+            r"((?=[-_=/+.]{0,64}[A-Za-z0-9])[A-Za-z0-9+/=_.-]{16,})(?![A-Za-z0-9+/=_.-])",
+            re.IGNORECASE,
+        ),
+        2,
+    ),
+    (
+        "bearer_auth",
+        re.compile(
+            r"((?<![A-Za-z0-9_-])Bearer[ \t]{1,8}[*_`~\"']{0,4})"
+            r"((?=[A-Za-z0-9._+/=-]{0,128}[0-9])(?=[A-Za-z0-9._+/=-]{0,128}[A-Za-z])[A-Za-z0-9._+/=-]{20,})"
+            r"(?![A-Za-z0-9._+/=-])"
+        ),
+        2,
+    ),
+    (
+        "basic_auth",
+        re.compile(
+            r"((?<![A-Za-z0-9_-])(?:proxy[-_])?authorization[*_`~\"']{0,4}[ \t]{0,8}[:=：][ \t]{0,8}"
+            r"(?:[*_`~\"']{1,4}[ \t]{0,4})?basic[ \t]{1,8}[*_`~\"']{0,4})"
+            r"((?!(?-i:[a-z]+)(?![A-Za-z0-9+/=]))[A-Za-z0-9+/=]{12,})(?![A-Za-z0-9+/=])",
+            re.IGNORECASE,
+        ),
+        2,
+    ),
+    (
+        "basic_auth",
+        re.compile(r"(https?://[^/\s:@\[\]]{1,64}:)([^/\s@\[\]]{6,128})(?=@[A-Za-z0-9.-]+)", re.IGNORECASE),
+        2,
+    ),
+    (
+        "secret_assignment",
+        re.compile(
+            r"((?:\b|(?<=_))(?:api[_-]?key|api[_-]?secret|api[_-]?token|"
+            r"(?:aws[_-]?)?(?:client[_-]?)?secret(?:[_-]?(?:access[_-]?)?key)?|"
+            r"(?:access|refresh|auth|bearer|id|private|webhook|signing)[_-]?(?:token|secret|key))"
+            r"[*_`~\"']{0,4}[ \t]{0,8}[:=：][ \t]{0,8}(?:[*_`~\"']{1,4}[ \t]{0,4})?)"
+            r"((?!https?://)(?!(?-i:[a-z]+(?:_[a-z]+)*)(?![A-Za-z0-9+/=_-]))"
+            r"(?!(?-i:[A-Z]+(?:_[A-Z]+)+)(?![A-Za-z0-9+/=_-]))"
+            r"(?=[-_=/+]{0,64}[A-Za-z0-9])[A-Za-z0-9+/=_-]{16,})(?![A-Za-z0-9+/=_-])",
+            re.IGNORECASE,
+        ),
+        2,
+    ),
+    (
+        "password_assignment",
+        re.compile(
+            r"((?:\b|(?<=_))pass(?:word|wd)[*_`~\"']{0,4}[ \t]{0,8}[:=：][ \t]{0,8}(?:[*_`~\"']{1,4}[ \t]{0,4})?)"
+            r"((?=[0-9!@#$%^&*+=._-]{0,128}[A-Za-z])(?=[A-Za-z!@#$%^&*+=._-]{0,128}[0-9])"
+            r"[A-Za-z0-9!@#$%^&*+=._-]{10,})(?![A-Za-z0-9!@#$%^&*+=._-])",
+            re.IGNORECASE,
+        ),
+        2,
+    ),
+)
+
+
+def _extract_cf_chars(text: str) -> List[str]:
+    """Return unique Unicode Format (`Cf`) characters in `text` (O(1) fast path on ASCII)."""
+    if not text or text.isascii():
+        return []
+    return [ch for ch in set(text) if ord(ch) >= 0x80 and unicodedata.category(ch) == "Cf"]
+
+
+def _strip_pem_line_prefix(raw_line: str) -> str:
+    i = 0
+    n = len(raw_line)
+    while i < n and raw_line[i] in " \t>":
+        i += 1
+    j = n
+    while j > i and raw_line[j - 1] in " \t":
+        j -= 1
+    return raw_line[i:j]
+
+
+def _is_pem_b64_token(tok: str) -> bool:
+    if not tok:
+        return False
+    if tok.endswith("..."):
+        tok = tok[:-3]
+    elif tok.endswith("\u2026"):
+        tok = tok[:-1]
+    return bool(tok and _PEM_B64_TOKEN_RE.match(tok))
+
+
+def _find_pem_spans(text: str) -> List[Tuple[int, int]]:
+    """Find full and truncated PEM/PGP private/secret key spans in strict O(N) time."""
+    if not text or "----" not in text:
+        return []
+    spans: List[Tuple[int, int]] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        m = _PEM_BEGIN_RE.search(text, pos)
+        if not m:
+            break
+        start = m.start()
+        cur = m.end()
+        end = cur
+        found_end = False
+
+        # 1. Optional inline base64 tokens and/or inline END marker on the same line
+        scan = cur
+        while scan < n:
+            ws = scan
+            while ws < n and text[ws] in " \t":
+                ws += 1
+            if ws >= n or text[ws] in "\r\n":
+                break
+            em = _PEM_END_INLINE_RE.match(text, ws)
+            if em:
+                end = em.end()
+                scan = end
+                found_end = True
+                break
+            if text.startswith("\\n", ws) or text.startswith("\\r\\n", ws):
+                break
+            tok_end = ws
+            while tok_end < n and text[tok_end] not in _PEM_INLINE_STOP:
+                if text[tok_end] == "-" and text.startswith("----", tok_end):
+                    break
+                tok_end += 1
+            if tok_end == ws:
+                break
+            if _is_pem_b64_token(text[ws:tok_end]):
+                end = tok_end
+                scan = tok_end
+                continue
+            break
+
+        # 2. Multi-line or JSON/env escaped-newline continuation
+        if not found_end:
+            ws_end = end
+            while ws_end < n and text[ws_end] in " \t":
+                ws_end += 1
+            if ws_end < n and text[ws_end] in "\r\n":
+                line_scan = ws_end
+                saw_body = end > cur
+                pending_blanks = 0
+                while line_scan < n:
+                    if text.startswith("\r\n", line_scan):
+                        nl_end = line_scan + 2
+                    elif text[line_scan] in "\r\n":
+                        nl_end = line_scan + 1
+                    else:
+                        break
+                    next_lf = text.find("\n", nl_end)
+                    next_cr = text.find("\r", nl_end)
+                    if next_lf == -1:
+                        line_end = next_cr if next_cr != -1 else n
+                    elif next_cr == -1:
+                        line_end = next_lf
+                    else:
+                        line_end = next_cr if next_cr < next_lf else next_lf
+                    stripped = _strip_pem_line_prefix(text[nl_end:line_end])
+                    if not stripped:
+                        if pending_blanks < 2:
+                            pending_blanks += 1
+                            line_scan = line_end
+                            continue
+                        break
+                    if _PEM_END_LINE_RE.match(stripped):
+                        end = line_end
+                        break
+                    if not saw_body and _PEM_ARMOR_HEADER_RE.match(stripped):
+                        pending_blanks = 0
+                        end = line_end
+                        line_scan = line_end
+                        continue
+                    if (pending_blanks == 0 or not saw_body) and _is_pem_b64_token(stripped):
+                        saw_body = True
+                        pending_blanks = 0
+                        end = line_end
+                        line_scan = line_end
+                        continue
+                    break
+            elif text.startswith("\\n", ws_end) or text.startswith("\\r\\n", ws_end):
+                esc_scan = ws_end
+                saw_body = end > cur
+                pending_blanks = 0
+                while esc_scan < n:
+                    if text.startswith("\\r\\n", esc_scan):
+                        seg_start = esc_scan + 4
+                    elif text.startswith("\\n", esc_scan):
+                        seg_start = esc_scan + 2
+                    else:
+                        break
+                    seg_end = seg_start
+                    while seg_end < n and text[seg_end] not in "\r\n\"'\\}]":
+                        seg_end += 1
+                    seg_raw = text[seg_start:seg_end]
+                    stripped = _strip_pem_line_prefix(seg_raw)
+                    if not stripped:
+                        if pending_blanks < 2:
+                            pending_blanks += 1
+                            esc_scan = seg_end
+                            continue
+                        break
+                    if _PEM_END_LINE_RE.match(stripped):
+                        end = seg_end
+                        break
+                    if not saw_body and _PEM_ARMOR_HEADER_RE.match(stripped):
+                        pending_blanks = 0
+                        end = seg_end
+                        esc_scan = seg_end
+                        continue
+                    if (pending_blanks == 0 or not saw_body) and _is_pem_b64_token(stripped):
+                        saw_body = True
+                        pending_blanks = 0
+                        end = seg_end
+                        esc_scan = seg_end
+                        continue
+                    break
+
+        spans.append((start, end))
+        pos = max(end, cur)
+    return spans
+
+
+def _replace_spans(text: str, spans: Sequence[Tuple[int, int]], repl: str) -> str:
+    parts: List[str] = []
+    prev = 0
+    for s, e in spans:
+        if e <= s or s < prev:
+            continue
+        if s > prev:
+            parts.append(text[prev:s])
+        parts.append(repl)
+        prev = e
+    if prev < len(text):
+        parts.append(text[prev:])
+    return "".join(parts)
+
+
+def redact_inline_secrets(text: str) -> Tuple[str, List[str]]:
+    """Redact inline secrets and PEM/PGP private key blocks in linear O(N) time.
+
+    Returns `(redacted_text, matched_tags)` while preserving surrounding safe text.
+    Unicode Format (`Cf`) characters inserted inside secrets cannot bypass redaction,
+    while unrelated `Cf` characters (such as ZWJ emoji sequences) stay intact.
+    """
+    if not text:
+        return text, []
+
+    matched: List[str] = []
+
+    def _record_tag(tag: str) -> None:
+        if tag not in matched:
+            matched.append(tag)
+
+    cf_chars = _extract_cf_chars(text)
+    if not cf_chars:
+        out = text
+        pem_spans = _find_pem_spans(out)
+        if pem_spans:
+            out = _replace_spans(out, pem_spans, REDACTED_SECRET_PLACEHOLDER)
+            _record_tag("private_key")
+        for tag, pattern, group_idx in _INLINE_SECRET_RULES:
+            spans = [(m.start(group_idx), m.end(group_idx)) for m in pattern.finditer(out)]
+            if spans:
+                out = _replace_spans(out, spans, REDACTED_SECRET_PLACEHOLDER)
+                _record_tag(tag)
+        return out, matched
+
+    cf_set = set(cf_chars)
+    cur_text = text
+    cur_stripped = text.translate(str.maketrans("", "", "".join(cf_chars)))
+    orig_indices: Optional[List[int]] = None
+
+    def _apply_stripped_spans(tag: str, spans: Sequence[Tuple[int, int]]) -> None:
+        nonlocal cur_text, cur_stripped, orig_indices
+        if not spans:
+            return
+        _record_tag(tag)
+        if orig_indices is None and len(cur_stripped) == len(cur_text):
+            cur_text = _replace_spans(cur_text, spans, REDACTED_SECRET_PLACEHOLDER)
+            cur_stripped = cur_text
+            return
+        if orig_indices is None:
+            orig_indices = [i for i, ch in enumerate(cur_text) if ch not in cf_set]
+
+        repl = REDACTED_SECRET_PLACEHOLDER
+        repl_len = len(repl)
+        new_text_parts: List[str] = []
+        new_stripped_parts: List[str] = []
+        new_orig_indices: List[int] = []
+        prev_o = 0
+        prev_s = 0
+        new_text_pos = 0
+
+        for s_start, s_end in spans:
+            if s_end <= s_start or s_start < prev_s:
+                continue
+            o_start = orig_indices[s_start]
+            o_end = orig_indices[s_end - 1] + 1
+            if o_start > prev_o:
+                new_text_parts.append(cur_text[prev_o:o_start])
+            if s_start > prev_s:
+                new_stripped_parts.append(cur_stripped[prev_s:s_start])
+                shift = new_text_pos - prev_o
+                new_orig_indices.extend(idx + shift for idx in orig_indices[prev_s:s_start])
+            new_text_pos += o_start - prev_o
+
+            new_text_parts.append(repl)
+            new_stripped_parts.append(repl)
+            new_orig_indices.extend(range(new_text_pos, new_text_pos + repl_len))
+            new_text_pos += repl_len
+
+            prev_o = o_end
+            prev_s = s_end
+
+        if prev_o < len(cur_text):
+            new_text_parts.append(cur_text[prev_o:])
+        if prev_s < len(cur_stripped):
+            new_stripped_parts.append(cur_stripped[prev_s:])
+            shift = new_text_pos - prev_o
+            new_orig_indices.extend(idx + shift for idx in orig_indices[prev_s:])
+
+        cur_text = "".join(new_text_parts)
+        cur_stripped = "".join(new_stripped_parts)
+        orig_indices = new_orig_indices
+
+    pem_spans = _find_pem_spans(cur_stripped)
+    if pem_spans:
+        _apply_stripped_spans("private_key", pem_spans)
+
+    for tag, pattern, group_idx in _INLINE_SECRET_RULES:
+        spans = [(m.start(group_idx), m.end(group_idx)) for m in pattern.finditer(cur_stripped)]
+        if spans:
+            _apply_stripped_spans(tag, spans)
+
+    return cur_text, matched
+
+
+def _redact_nested_value(value: Any, _depth: int = 0) -> Tuple[Any, bool]:
+    """Recursively redact secrets inside strings, lists, tuples, and dicts without mutating input."""
+    if _depth > 24:
+        return value, False
+    if isinstance(value, str):
+        cleaned, tags = redact_inline_secrets(value)
+        return cleaned, bool(tags)
+    if isinstance(value, list):
+        found_any = False
+        cleaned_list: List[Any] = []
+        for item in value:
+            c_item, found = _redact_nested_value(item, _depth + 1)
+            found_any = found_any or found
+            cleaned_list.append(c_item)
+        return cleaned_list, found_any
+    if isinstance(value, tuple):
+        found_any = False
+        cleaned_items: List[Any] = []
+        for item in value:
+            c_item, found = _redact_nested_value(item, _depth + 1)
+            found_any = found_any or found
+            cleaned_items.append(c_item)
+        return tuple(cleaned_items), found_any
+    if isinstance(value, dict):
+        found_any = False
+        cleaned_dict: Dict[str, Any] = {}
+        for k, v in value.items():
+            c_v, found = _redact_nested_value(v, _depth + 1)
+            found_any = found_any or found
+            cleaned_dict[k] = c_v
+        return cleaned_dict, found_any
+    return value, False
 
 
 def compute_content_hash(
@@ -448,8 +931,19 @@ class PluginRuntime:
             if tier not in ALLOWED_PRIVACY_TIERS:
                 tier = "local_only"
 
-        clean_title = (title or "").strip()[:240]
-        clean_text = (text or "").strip()
+        secret_redacted = False
+
+        raw_title = (title or "").strip()
+        redacted_title, title_tags = redact_inline_secrets(raw_title)
+        if title_tags:
+            secret_redacted = True
+        clean_title = redacted_title[:240]
+
+        raw_text = (text or "").strip()
+        redacted_text, text_tags = redact_inline_secrets(raw_text)
+        if text_tags:
+            secret_redacted = True
+        clean_text = redacted_text
         if len(clean_text) > self.max_body_chars:
             suffix = "\n...[truncated]"
             clean_text = clean_text[:self.max_body_chars - len(suffix)] + suffix
@@ -462,11 +956,31 @@ class PluginRuntime:
             "text": clean_text,
         }
         if tags:
-            content["tags"] = sorted({str(t).strip() for t in tags if str(t).strip()})[:50]
+            clean_tags: List[str] = []
+            for t in tags:
+                ts = str(t).strip()
+                if not ts:
+                    continue
+                red_t, t_hits = redact_inline_secrets(ts)
+                if t_hits:
+                    secret_redacted = True
+                if red_t:
+                    clean_tags.append(red_t)
+            if clean_tags:
+                content["tags"] = sorted(set(clean_tags))[:50]
         if extra_content:
-            for k, v in extra_content.items():
+            red_extra, extra_hit = _redact_nested_value(extra_content)
+            if extra_hit:
+                secret_redacted = True
+            for k, v in red_extra.items():
                 if v is not None:
                     content[k] = v
+
+        red_hash_extra = content_hash_extra
+        if content_hash_extra is not None:
+            red_hash_extra, hash_extra_hit = _redact_nested_value(content_hash_extra)
+            if hash_extra_hit:
+                secret_redacted = True
 
         source_hash = sha256_text(f"{kind}|{clean_title}|{clean_text[:4096]}")
         computed_content_hash = (
@@ -477,7 +991,7 @@ class PluginRuntime:
                 clean_text,
                 t_start_int,
                 t_end_int,
-                extra=content_hash_extra,
+                extra=red_hash_extra,
             )
         )
         provenance: Dict[str, Any] = {
@@ -487,9 +1001,19 @@ class PluginRuntime:
             "content_hash": computed_content_hash,
         }
         if locator:
-            provenance["locator"] = str(locator)[:1024]
+            red_loc, loc_hits = redact_inline_secrets(str(locator))
+            if loc_hits:
+                secret_redacted = True
+            provenance["locator"] = red_loc[:1024]
 
-        ev_context: Dict[str, Any] = dict(context or {})
+        ev_context: Dict[str, Any]
+        if context:
+            red_ctx, ctx_hit = _redact_nested_value(dict(context))
+            if ctx_hit:
+                secret_redacted = True
+            ev_context = red_ctx
+        else:
+            ev_context = {}
 
         norm_signal: Optional[str] = None
         if signal_hint is not None and str(signal_hint).strip():
@@ -506,25 +1030,62 @@ class PluginRuntime:
             else:
                 valid_until_int = None
 
-        clean_project_hint = str(project_hint).strip()[:160] if project_hint and str(project_hint).strip() else None
+        clean_project_hint: Optional[str] = None
+        if project_hint and str(project_hint).strip():
+            red_ph, ph_hits = redact_inline_secrets(str(project_hint).strip())
+            if ph_hits:
+                secret_redacted = True
+            clean_project_hint = red_ph[:160]
         if clean_project_hint:
             ev_context["project_hint"] = clean_project_hint
 
-        resolved_project = str(project).strip()[:160] if project and str(project).strip() else clean_project_hint
+        resolved_project: Optional[str] = clean_project_hint
+        if project and str(project).strip():
+            red_proj, proj_hits = redact_inline_secrets(str(project).strip())
+            if proj_hits:
+                secret_redacted = True
+            resolved_project = red_proj[:160]
+
+        clean_actor = actor or "owner"
+        red_actor, actor_hits = redact_inline_secrets(str(clean_actor))
+        if actor_hits:
+            secret_redacted = True
+        clean_actor = red_actor or "owner"
+
+        clean_anchors: List[str] = []
+        for a in anchors or []:
+            astr = str(a).strip()
+            if not astr:
+                continue
+            red_a, a_hits = redact_inline_secrets(astr)
+            if a_hits:
+                secret_redacted = True
+            if red_a:
+                clean_anchors.append(red_a)
+
+        ev_pii_tags: List[str] = []
+        for tag in pii_tags or []:
+            ts = str(tag).strip()
+            if ts and ts not in ev_pii_tags:
+                ev_pii_tags.append(ts)
+        if secret_redacted or "secret_redacted" in ev_pii_tags:
+            tier = "local_only"
+            if "secret_redacted" not in ev_pii_tags:
+                ev_pii_tags.append("secret_redacted")
 
         ev: Dict[str, Any] = {
             "source": self.source_namespace,
             "kind": kind,
             "t_start": t_start_int,
             "t_observed": now_ms(),
-            "actor": actor or "owner",
+            "actor": clean_actor,
             "content": content,
             "context": ev_context,
-            "anchors": sorted({str(a).strip() for a in (anchors or []) if str(a).strip()})[:40],
+            "anchors": sorted(set(clean_anchors))[:40],
             "provenance": provenance,
             "privacy": {
                 "tier": tier,
-                "pii_tags": list(pii_tags or []),
+                "pii_tags": ev_pii_tags,
             },
         }
         if t_end_int is not None:
@@ -734,31 +1295,169 @@ def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
         raise
 
 
-def run_cmd_safe(
-    cmd: Sequence[str], timeout_s: float = 15.0, *, stdin_text: Optional[str] = None
-) -> Tuple[int, str, str]:
-    """Run an external CLI safely with a strict timeout; never hangs on dialogs."""
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Terminate a spawned subprocess and its entire POSIX process group."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
     try:
-        proc = subprocess.run(
-            list(cmd),
-            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
-            capture_output=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        return (
-            proc.returncode,
-            proc.stdout.decode("utf-8-sig", errors="replace"),
-            proc.stderr.decode("utf-8", errors="replace"),
-        )
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _drain_pipe_bounded(pipe: Any, cap: int, out_buf: bytearray, truncated: List[bool]) -> None:
+    """Read a pipe in fixed chunks while capping retained RAM at `cap` bytes."""
+    try:
+        while True:
+            chunk = pipe.read(65536)
+            if not chunk:
+                break
+            rem = cap - len(out_buf)
+            if rem > 0:
+                out_buf.extend(chunk[:rem])
+                if len(chunk) > rem:
+                    truncated[0] = True
+            else:
+                truncated[0] = True
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def _write_stdin_pipe(pipe: Any, data: bytes) -> None:
+    try:
+        pipe.write(data)
+        pipe.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def run_cmd_safe(
+    cmd: Sequence[str],
+    timeout_s: float = 15.0,
+    *,
+    stdin_text: Optional[str] = None,
+    max_stdout_bytes: int = MAX_CMD_STDOUT_BYTES,
+    max_stderr_bytes: int = MAX_CMD_STDERR_BYTES,
+) -> Tuple[int, str, str]:
+    """Run an external CLI safely with bounded output caps and POSIX process-group kill on timeout."""
+    cmd_list = list(cmd)
+    if not cmd_list:
+        return 127, "", "command not found: "
+
+    stdin_bytes: Optional[bytes] = None
+    if stdin_text is not None:
+        try:
+            stdin_bytes = stdin_text.encode("utf-8")
+        except UnicodeError:
+            return 65, "", "invalid command encoding"
+
+    stdout_cap = max(0, int(max_stdout_bytes))
+    stderr_cap = max(0, int(max_stderr_bytes))
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd_list, **popen_kwargs)
     except UnicodeError:
         return 65, "", "invalid command encoding"
-    except subprocess.TimeoutExpired:
-        return 124, "", f"command timed out after {timeout_s}s"
     except FileNotFoundError:
-        return 127, "", f"command not found: {cmd[0]}"
+        return 127, "", f"command not found: {cmd_list[0]}"
     except OSError as exc:
         return 126, "", str(exc)
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_trunc = [False]
+    stderr_trunc = [False]
+
+    t_out = threading.Thread(
+        target=_drain_pipe_bounded,
+        args=(proc.stdout, stdout_cap, stdout_buf, stdout_trunc),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain_pipe_bounded,
+        args=(proc.stderr, stderr_cap, stderr_buf, stderr_trunc),
+        daemon=True,
+    )
+    t_in: Optional[threading.Thread] = None
+    if stdin_bytes is not None and proc.stdin is not None:
+        t_in = threading.Thread(target=_write_stdin_pipe, args=(proc.stdin, stdin_bytes), daemon=True)
+        t_in.start()
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    timed_out = False
+    try:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if timed_out:
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+        else:
+            t_out.join(timeout=max(0.0, deadline - time.monotonic()))
+            t_err.join(timeout=max(0.0, deadline - time.monotonic()))
+            if t_out.is_alive() or t_err.is_alive():
+                # An orphan grandchild in the same process group is still holding stdout/stderr open.
+                timed_out = True
+                _kill_process_group(proc)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+        if t_in is not None:
+            t_in.join(timeout=0.5)
+    except BaseException:
+        if proc.poll() is None:
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    if timed_out:
+        return 124, "", f"command timed out after {timeout_s}s"
+    return (
+        proc.returncode if proc.returncode is not None else 0,
+        bytes(stdout_buf).decode("utf-8-sig", errors="replace"),
+        bytes(stderr_buf).decode("utf-8", errors="replace"),
+    )
 
 
 def iter_files_limited(root: Path, suffixes: Sequence[str], max_files: int = 500) -> Iterable[Path]:

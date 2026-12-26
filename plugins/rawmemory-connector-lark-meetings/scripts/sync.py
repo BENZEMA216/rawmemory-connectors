@@ -32,6 +32,7 @@ from rm_plugin_sdk import (  # noqa: E402
     is_low_signal_empty,
     now_ms,
     parse_iso_to_ms,
+    redact_inline_secrets,
     sha256_text,
 )
 
@@ -55,35 +56,12 @@ _OPAQUE_ID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
     re.IGNORECASE,
 )
-INLINE_SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
-    # Full multi-line PEM private key block (header + base64 body + footer)
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-    # Truncated PEM fallback when max_body_chars cuts off the END line (supports YAML indent & `>` quotes)
-    re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]+[A-Za-z0-9+/=_-]+)*"
-        r"(?:\r?\n[ \t>]*[A-Za-z0-9-]+:[ \t]*[^\r\n]*)*"
-        r"(?:(?:\r?\n[ \t>]*)?(?:\r?\n[ \t>]*[A-Za-z0-9+/=_-]+[ \t]*)+)?"
-        r"(?:\r?\n[ \t>]*-----END[^\r\n]*)?"
-    ),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
-)
 
 
 def _redact_inline_secrets(text: str) -> Tuple[str, bool]:
     """Scrub embedded private keys and high-confidence API tokens before storing."""
-    if not text:
-        return text, False
-    redacted = text
-    changed = False
-    for pat in INLINE_SECRET_PATTERNS:
-        updated, count = pat.subn("[REDACTED_SECRET]", redacted)
-        if count:
-            redacted = updated
-            changed = True
-    return redacted, changed
+    out, tags = redact_inline_secrets(text)
+    return out, bool(tags)
 
 
 def _is_safe_cli_id(value: str) -> bool:

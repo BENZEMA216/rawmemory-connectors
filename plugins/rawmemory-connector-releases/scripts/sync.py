@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
+    _read_regular,
     iter_files_limited,
     now_ms,
     parse_csv_list,
@@ -39,6 +40,7 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-releases"
 SOURCE_NS = "dev.releases"
 DEFAULT_PRIVACY = "local_only"
+MAX_LOCAL_MANIFEST_BYTES = 4 * 1024 * 1024  # 4 MiB
 # Include both attribution and mapping in the update fingerprint. Older
 # syncs labeled status reports as owner events, even with identical text.
 _REPORTER = "automation"
@@ -1121,8 +1123,11 @@ def _load_local_manifests(dirs: Sequence[Path]) -> Tuple[List[Dict[str, Any]], L
             continue
         for fp in iter_files_limited(root, (".json",), max_files=60):
             try:
-                raw = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                raw_bytes = _read_regular(fp, max_bytes=MAX_LOCAL_MANIFEST_BYTES)
+                if raw_bytes is None:
+                    continue
+                raw = json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, ValueError, RuntimeError):
                 notes.append("manifest_invalid_json")
                 continue
             if isinstance(raw, list):

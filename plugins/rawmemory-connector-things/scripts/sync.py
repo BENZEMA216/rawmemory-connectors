@@ -14,9 +14,11 @@ Upgraded for v2 Context Contract (`consumption_mode: hybrid`, `default_ttl_hours
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 from contextlib import closing
@@ -27,7 +29,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
+    _read_regular,
     decode_text,
+    is_cloud_dataless,
     iter_files_limited,
     now_ms,
     parse_csv_list,
@@ -39,6 +43,9 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-things"
 SOURCE_NS = "tasks.things"
 DEFAULT_PRIVACY = "shareable"
+MAX_SQLITE_COMPONENT_BYTES = 128 * 1024 * 1024  # 128 MiB
+MAX_INBOX_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
+_COPY_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 TWO_HOURS_MS = 2 * 3600 * 1000
 ONE_DAY_MS = 24 * 3600 * 1000
 TTL_14D_MS = 336 * 3600 * 1000
@@ -208,22 +215,87 @@ def query_things_jxa(
         return [], "things_jxa_parse_error"
 
 
-def _snapshot_files(db_path: Path):
-    """A changing database/WAL pair cannot be treated as a coherent offline copy."""
+def _snapshot_files(db_path: Path, *, max_bytes: Optional[int] = None):
+    """A changing, linked, cloud-evicted, or oversized database/WAL pair cannot be copied safely."""
+    cap = MAX_SQLITE_COMPONENT_BYTES if max_bytes is None else max_bytes
     result = {}
     for path in (db_path, Path(f"{db_path}-wal")):
-        if path.is_symlink():
-            raise OSError("Linked database component")
         try:
-            st = path.stat()
+            st = path.lstat()
         except FileNotFoundError:
             if path == db_path:
                 raise
             continue
-        if not path.is_file():
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError("Linked database component")
+        if not stat.S_ISREG(st.st_mode):
             raise OSError("Invalid database component")
-        result[path] = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if is_cloud_dataless(st):
+            raise OSError("Cloud-evicted database component")
+        if st.st_size > cap:
+            raise OSError("Oversized database component")
+        result[path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     return result
+
+
+def _copy_regular_bounded(
+    src: Path,
+    dst: Path,
+    *,
+    max_bytes: Optional[int] = None,
+) -> None:
+    """Copy a regular, local, bounded file using O_NOFOLLOW|O_NONBLOCK + fstat + samestat."""
+    cap = MAX_SQLITE_COMPONENT_BYTES if max_bytes is None else max_bytes
+    lstat_res = src.lstat()
+    if stat.S_ISLNK(lstat_res.st_mode):
+        raise OSError("Linked database component")
+    if not stat.S_ISREG(lstat_res.st_mode):
+        raise OSError("Invalid database component")
+    if is_cloud_dataless(lstat_res):
+        raise OSError("Cloud-evicted database component")
+    if lstat_res.st_size > cap:
+        raise OSError("Oversized database component")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    in_fd = os.open(src, flags)
+    try:
+        fstat_res = os.fstat(in_fd)
+        if not stat.S_ISREG(fstat_res.st_mode):
+            raise OSError("Invalid database component")
+        if not os.path.samestat(lstat_res, fstat_res):
+            raise OSError("Database component changed during open")
+        if is_cloud_dataless(fstat_res):
+            raise OSError("Cloud-evicted database component")
+        if fstat_res.st_size > cap:
+            raise OSError("Oversized database component")
+
+        out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        out_fd = os.open(dst, out_flags, 0o600)
+        try:
+            copied = 0
+            with os.fdopen(in_fd, "rb", closefd=False) as rf, os.fdopen(out_fd, "wb", closefd=False) as wf:
+                while True:
+                    chunk = rf.read(_COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > cap:
+                        raise OSError("Oversized database component")
+                    wf.write(chunk)
+        except Exception:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+            try:
+                dst.unlink()
+            except OSError:
+                pass
+            raise
+        else:
+            os.close(out_fd)
+    finally:
+        os.close(in_fd)
 
 
 def query_things_sqlite(
@@ -234,135 +306,144 @@ def query_things_sqlite(
     include_canceled: bool = True,
     known_open: Optional[Sequence[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-    if db_path.is_symlink() or not db_path.is_file():
-        return [], "sqlite_db_path_not_found"
     try:
-        with tempfile.TemporaryDirectory(prefix="rm_things_ro_") as td:
-            cp = Path(td) / "things.sqlite"
-            before = _snapshot_files(db_path)
-            shutil.copyfile(db_path, cp)
-            wal = Path(f"{db_path}-wal")
-            if wal in before:
-                shutil.copyfile(wal, f"{cp}-wal")
-            if before != _snapshot_files(db_path):
-                return [], "sqlite_snapshot_busy"
-            # Let SQLite rebuild its transient WAL index in the private temporary directory.
-            with closing(sqlite3.connect(cp.as_uri() + "?mode=ro", uri=True)) as conn:
-                conn.row_factory = sqlite3.Row
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(TMTask)").fetchall()}
-                areas = {r["uuid"]: r["title"] for r in conn.execute("SELECT uuid, title FROM TMArea").fetchall()}
-                projects = {
-                    r["uuid"]: r["title"]
-                    for r in conn.execute("SELECT uuid, title FROM TMTask WHERE type=1 AND trashed=0").fetchall()
+        db_path.lstat()
+    except FileNotFoundError:
+        return [], "sqlite_db_path_not_found"
+    except OSError as exc:
+        return [], f"sqlite_read_error({type(exc).__name__})"
+
+    td: Optional[str] = None
+    try:
+        td = tempfile.mkdtemp(prefix="rm_things_ro_")
+        cp = Path(td) / "things.sqlite"
+        before = _snapshot_files(db_path)
+        _copy_regular_bounded(db_path, cp)
+        wal = Path(f"{db_path}-wal")
+        if wal in before:
+            _copy_regular_bounded(wal, Path(f"{cp}-wal"))
+        if before != _snapshot_files(db_path):
+            return [], "sqlite_snapshot_busy"
+        # Let SQLite rebuild its transient WAL index in the private temporary directory.
+        with closing(sqlite3.connect(cp.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(TMTask)").fetchall()}
+            areas = {r["uuid"]: r["title"] for r in conn.execute("SELECT uuid, title FROM TMArea").fetchall()}
+            projects = {
+                r["uuid"]: r["title"]
+                for r in conn.execute("SELECT uuid, title FROM TMTask WHERE type=1 AND trashed=0").fetchall()
+            }
+            tag_map: Dict[str, List[str]] = {}
+            try:
+                for r in conn.execute(
+                    "SELECT tt.tasks AS task_uuid, tg.title AS tag_title "
+                    "FROM TMTaskTag tt JOIN TMTag tg ON tg.uuid = tt.tags"
+                ).fetchall():
+                    tag_map.setdefault(r["task_uuid"], []).append(r["tag_title"])
+            except sqlite3.Error:
+                pass
+
+            statuses = [0]
+            if include_completed:
+                statuses.append(3)
+            if include_canceled:
+                statuses.append(2)
+            status_sql = f"status IN ({','.join(str(s) for s in statuses)})"
+
+            select_cols = [
+                "uuid",
+                "title",
+                "notes",
+                "status",
+                "creationDate",
+                "stopDate",
+                "project",
+                "area",
+            ]
+            for opt_col in ("userModificationDate", "start", "startDate", "deadline", "trashed"):
+                if opt_col in cols:
+                    select_cols.append(opt_col)
+            order_expr = "COALESCE(userModificationDate, creationDate)" if "userModificationDate" in cols else "creationDate"
+            rows = conn.execute(
+                f"SELECT {', '.join(select_cols)} "
+                f"FROM TMTask WHERE type=0 AND trashed=0 AND {status_sql} "
+                f"ORDER BY {order_expr} DESC LIMIT ?",
+                (max_tasks,),
+            ).fetchall()
+
+            seen_uuids = {r["uuid"] for r in rows}
+            # Check if any previously open tasks were trashed, closed, or physically deleted.
+            extra_rows = []
+            deleted_known: List[str] = []
+            if known_open:
+                missing = [u for u in known_open if u not in seen_uuids][:200]
+                if missing:
+                    placeholders = ",".join("?" for _ in missing)
+                    extra_rows = conn.execute(
+                        f"SELECT {', '.join(select_cols)} FROM TMTask WHERE type=0 AND uuid IN ({placeholders})",
+                        missing,
+                    ).fetchall()
+                    found_extra = {r["uuid"] for r in extra_rows}
+                    seen_uuids.update(found_extra)
+                    deleted_known = [u for u in missing if u not in found_extra]
+
+        cur_ms = now_ms()
+        out: List[Dict[str, Any]] = []
+        # Emit status-transition rows for previously open tasks first so max_tasks truncation never drops them.
+        for u in deleted_known:
+            out.append({"id": u, "name": "", "notes": "", "status": "canceled", "list": "Trash", "deleted": True})
+        for r in [*extra_rows, *rows]:
+            row_keys = set(r.keys())
+            is_trashed = bool(r["trashed"]) if "trashed" in row_keys else False
+            st_norm = _normalize_status(r["status"], trashed=is_trashed)
+            when_raw = r["startDate"] if "startDate" in row_keys else None
+            deadline_raw = r["deadline"] if "deadline" in row_keys else None
+            when_ms, when_iso = _decode_things_date(when_raw)
+            _, deadline_iso = _decode_things_date(deadline_raw)
+            start_bucket = r["start"] if "start" in row_keys else None
+            if is_trashed:
+                lst = "Trash"
+            elif st_norm in {"completed", "canceled"}:
+                lst = "Logbook"
+            elif start_bucket == 0:
+                lst = "Inbox"
+            elif start_bucket == 2:
+                lst = "Someday"
+            elif when_ms and when_ms > cur_ms + ONE_DAY_MS:
+                lst = "Upcoming"
+            elif when_ms:
+                lst = "Today"
+            elif start_bucket == 1:
+                lst = "Anytime"
+            else:
+                lst = "Active"
+
+            stop_val = r["stopDate"]
+            out.append(
+                {
+                    "id": r["uuid"],
+                    "name": r["title"] or "",
+                    "notes": r["notes"] or "",
+                    "status": st_norm,
+                    "list": lst,
+                    "project": projects.get(r["project"] or "", ""),
+                    "area": areas.get(r["area"] or "", ""),
+                    "tags": tag_map.get(r["uuid"], []),
+                    "when": when_iso,
+                    "deadline": deadline_iso,
+                    "due_date": deadline_iso,
+                    "created_at": r["creationDate"],
+                    "updated_at": r["userModificationDate"] if "userModificationDate" in row_keys else None,
+                    "completed_at": stop_val if st_norm == "completed" else None,
+                    "canceled_at": stop_val if st_norm == "canceled" else None,
                 }
-                tag_map: Dict[str, List[str]] = {}
-                try:
-                    for r in conn.execute(
-                        "SELECT tt.tasks AS task_uuid, tg.title AS tag_title "
-                        "FROM TMTaskTag tt JOIN TMTag tg ON tg.uuid = tt.tags"
-                    ).fetchall():
-                        tag_map.setdefault(r["task_uuid"], []).append(r["tag_title"])
-                except sqlite3.Error:
-                    pass
-
-                statuses = [0]
-                if include_completed:
-                    statuses.append(3)
-                if include_canceled:
-                    statuses.append(2)
-                status_sql = f"status IN ({','.join(str(s) for s in statuses)})"
-
-                select_cols = [
-                    "uuid",
-                    "title",
-                    "notes",
-                    "status",
-                    "creationDate",
-                    "stopDate",
-                    "project",
-                    "area",
-                ]
-                for opt_col in ("userModificationDate", "start", "startDate", "deadline", "trashed"):
-                    if opt_col in cols:
-                        select_cols.append(opt_col)
-                order_expr = "COALESCE(userModificationDate, creationDate)" if "userModificationDate" in cols else "creationDate"
-                rows = conn.execute(
-                    f"SELECT {', '.join(select_cols)} "
-                    f"FROM TMTask WHERE type=0 AND trashed=0 AND {status_sql} "
-                    f"ORDER BY {order_expr} DESC LIMIT ?",
-                    (max_tasks,),
-                ).fetchall()
-
-                seen_uuids = {r["uuid"] for r in rows}
-                # Check if any previously open tasks were trashed, closed, or physically deleted.
-                extra_rows = []
-                deleted_known: List[str] = []
-                if known_open:
-                    missing = [u for u in known_open if u not in seen_uuids][:200]
-                    if missing:
-                        placeholders = ",".join("?" for _ in missing)
-                        extra_rows = conn.execute(
-                            f"SELECT {', '.join(select_cols)} FROM TMTask WHERE type=0 AND uuid IN ({placeholders})",
-                            missing,
-                        ).fetchall()
-                        found_extra = {r["uuid"] for r in extra_rows}
-                        seen_uuids.update(found_extra)
-                        deleted_known = [u for u in missing if u not in found_extra]
-
-            cur_ms = now_ms()
-            out: List[Dict[str, Any]] = []
-            # Emit status-transition rows for previously open tasks first so max_tasks truncation never drops them.
-            for u in deleted_known:
-                out.append({"id": u, "name": "", "notes": "", "status": "canceled", "list": "Trash", "deleted": True})
-            for r in [*extra_rows, *rows]:
-                row_keys = set(r.keys())
-                is_trashed = bool(r["trashed"]) if "trashed" in row_keys else False
-                st_norm = _normalize_status(r["status"], trashed=is_trashed)
-                when_raw = r["startDate"] if "startDate" in row_keys else None
-                deadline_raw = r["deadline"] if "deadline" in row_keys else None
-                when_ms, when_iso = _decode_things_date(when_raw)
-                _, deadline_iso = _decode_things_date(deadline_raw)
-                start_bucket = r["start"] if "start" in row_keys else None
-                if is_trashed:
-                    lst = "Trash"
-                elif st_norm in {"completed", "canceled"}:
-                    lst = "Logbook"
-                elif start_bucket == 0:
-                    lst = "Inbox"
-                elif start_bucket == 2:
-                    lst = "Someday"
-                elif when_ms and when_ms > cur_ms + ONE_DAY_MS:
-                    lst = "Upcoming"
-                elif when_ms:
-                    lst = "Today"
-                elif start_bucket == 1:
-                    lst = "Anytime"
-                else:
-                    lst = "Active"
-
-                stop_val = r["stopDate"]
-                out.append(
-                    {
-                        "id": r["uuid"],
-                        "name": r["title"] or "",
-                        "notes": r["notes"] or "",
-                        "status": st_norm,
-                        "list": lst,
-                        "project": projects.get(r["project"] or "", ""),
-                        "area": areas.get(r["area"] or "", ""),
-                        "tags": tag_map.get(r["uuid"], []),
-                        "when": when_iso,
-                        "deadline": deadline_iso,
-                        "due_date": deadline_iso,
-                        "created_at": r["creationDate"],
-                        "updated_at": r["userModificationDate"] if "userModificationDate" in row_keys else None,
-                        "completed_at": stop_val if st_norm == "completed" else None,
-                        "canceled_at": stop_val if st_norm == "canceled" else None,
-                    }
-                )
-            return out, None
+            )
+        return out, None
     except Exception as exc:
         return [], f"sqlite_read_error({type(exc).__name__})"
+    finally:
+        if td is not None:
+            shutil.rmtree(td, ignore_errors=True)
 
 
 def build_task_event(
@@ -550,7 +631,10 @@ def main() -> int:
 
     if rt.is_fixture_mode:
         for jp in iter_files_limited(rt.fixture_dir, [".json"], max_files=20):
-            data = json.loads(jp.read_text(encoding="utf-8"))
+            raw_bytes = _read_regular(jp, max_bytes=MAX_INBOX_JSON_BYTES)
+            if raw_bytes is None:
+                continue
+            data = json.loads(raw_bytes.decode("utf-8"))
             if isinstance(data, list):
                 raw_items.extend(x for x in data if isinstance(x, dict))
     else:
@@ -558,12 +642,15 @@ def main() -> int:
         inbox = rt.data_dir / "inbox" / "things"
         for jp in iter_files_limited(inbox, [".json"], max_files=50):
             try:
-                data = json.loads(decode_text(jp.read_bytes()))
+                raw_bytes = _read_regular(jp, max_bytes=MAX_INBOX_JSON_BYTES)
+                if raw_bytes is None:
+                    continue
+                data = json.loads(decode_text(raw_bytes))
                 if isinstance(data, list):
                     raw_items.extend(x for x in data if isinstance(x, dict))
                 else:
                     notes.append("things_json_invalid")
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 notes.append("things_json_invalid")
                 continue
 

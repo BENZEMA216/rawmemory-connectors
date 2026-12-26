@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
     _NoRedirects,
+    _read_regular,
     is_low_signal_empty,
     iter_files_limited,
     now_ms,
@@ -48,6 +49,7 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-linear"
 SOURCE_NS = "dev.linear"
 DEFAULT_PRIVACY = "local_only"
+MAX_EXPORT_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
 TTL_14D_MS = 336 * 3600 * 1000
 TERMINAL_ISSUE_STATES = frozenset({"completed", "canceled", "cancelled", "archived", "closed"})
 TERMINAL_PROJECT_STATES = frozenset({"completed", "canceled", "cancelled", "archived"})
@@ -810,8 +812,11 @@ def _load_export_dirs(dirs: Sequence[Path]) -> Tuple[List[Dict[str, Any]], List[
             continue
         for fp in iter_files_limited(root, (".json",), max_files=50):
             try:
-                raw = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                raw_bytes = _read_regular(fp, max_bytes=MAX_EXPORT_JSON_BYTES)
+                if raw_bytes is None:
+                    continue
+                raw = json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, ValueError, RuntimeError):
                 notes.append("export_invalid_json")
                 continue
             if isinstance(raw, list):

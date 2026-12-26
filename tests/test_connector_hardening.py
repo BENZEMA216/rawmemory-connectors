@@ -378,11 +378,11 @@ class HardeningTests(unittest.TestCase):
         db = self.root / "db.sqlite"
         db.write_bytes(b"synthetic")
         wal = self.root / "db.sqlite-wal"
-        def during_copy(source, dest):
+        def during_copy(source, dest, **kwargs):
             if source == db:
                 wal.write_bytes(b"changed")
 
-        with mock.patch.object(things.shutil, "copyfile", side_effect=during_copy), \
+        with mock.patch.object(things, "_copy_regular_bounded", side_effect=during_copy), \
                 mock.patch.object(things.sqlite3, "connect", side_effect=AssertionError("torn copy opened")):
             self.assertEqual(things.query_things_sqlite(db, False, 5), ([], "sqlite_snapshot_busy"))
             wal.unlink()
