@@ -32,6 +32,7 @@ from rm_plugin_sdk import (  # noqa: E402
     now_ms,
     parse_csv_list,
     parse_iso_to_ms,
+    redact_inline_secrets,
     run_cmd_safe,
     sha256_text,
 )
@@ -84,21 +85,6 @@ INLINE_TAG_RE = re.compile(r"(?:^|[\s(])#([A-Za-z0-9_\-/\u4e00-\u9fff]{1,48})")
 WIKILINK_RE = re.compile(r"\[\[([^\[\]|#\n]+)(?:#[^\[\]|\n]*)?(?:\|[^\[\]\n]*)?\]\]")
 XML_TAG_RE = re.compile(r"<[^>]+>")
 HIGHLIGHT_TAG_RE = re.compile(r"</?hb?>", re.I)
-INLINE_SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
-    # Full multi-line PEM private key block (header + base64 body + footer)
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-    # Truncated PEM fallback when max_body_chars cuts off the END line (supports YAML indent & `>` quotes)
-    re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]+[A-Za-z0-9+/=_-]+)*"
-        r"(?:\r?\n[ \t>]*[A-Za-z0-9-]+:[ \t]*[^\r\n]*)*"
-        r"(?:(?:\r?\n[ \t>]*)?(?:\r?\n[ \t>]*[A-Za-z0-9+/=_-]+[ \t]*)+)?"
-        r"(?:\r?\n[ \t>]*-----END[^\r\n]*)?"
-    ),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
-)
 
 
 def _parse_cli_json(stdout: str) -> Any:
@@ -189,13 +175,8 @@ def _tokenize_title(title: str, space_name: str = "") -> set:
 
 
 def _redact_inline_secrets(text: str) -> Tuple[str, bool]:
-    found = False
-    out = text
-    for pat in INLINE_SECRET_PATTERNS:
-        if pat.search(out):
-            found = True
-            out = pat.sub("[REDACTED_SECRET]", out)
-    return out, found
+    out, tags = redact_inline_secrets(text)
+    return out, bool(tags)
 
 
 def _extract_fetch_body(payload: Any) -> Tuple[str, Optional[int]]:

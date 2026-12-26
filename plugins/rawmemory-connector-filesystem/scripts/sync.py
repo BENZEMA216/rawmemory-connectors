@@ -40,6 +40,7 @@ from rm_plugin_sdk import (  # noqa: E402
     is_low_signal_empty,
     now_ms,
     parse_csv_list,
+    redact_inline_secrets,
     run_cmd_safe,
     sha256_text,
 )
@@ -230,22 +231,6 @@ HARD_FORBIDDEN_ROOT_PREFIXES_LOWER = (
 )
 HARD_FORBIDDEN_EXACT_ROOTS_LOWER = frozenset(
     {"/", "/var", "/private/var", "/tmp", "/private/tmp", "/users", "/home"}
-)
-
-INLINE_SECRET_PATTERNS: Tuple[re.Pattern, ...] = (
-    # Full multi-line PEM private key block (header + base64 body + footer)
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-    # Truncated PEM fallback when max_body_chars/read-cap cuts off the END line (supports YAML indent & `>` quotes)
-    re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]+[A-Za-z0-9+/=_-]+)*"
-        r"(?:\r?\n[ \t>]*[A-Za-z0-9-]+:[ \t]*[^\r\n]*)*"
-        r"(?:(?:\r?\n[ \t>]*)?(?:\r?\n[ \t>]*[A-Za-z0-9+/=_-]+[ \t]*)+)?"
-        r"(?:\r?\n[ \t>]*-----END[^\r\n]*)?"
-    ),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
 )
 
 GENERIC_PROJECT_DIRS = frozenset(
@@ -530,13 +515,8 @@ def parse_frontmatter(raw_text: str) -> Tuple[Dict[str, Any], str]:
 
 
 def _redact_inline_secrets(text: str) -> Tuple[str, bool]:
-    found = False
-    out = text
-    for pat in INLINE_SECRET_PATTERNS:
-        if pat.search(out):
-            found = True
-            out = pat.sub("[REDACTED_SECRET]", out)
-    return out, found
+    out, tags = redact_inline_secrets(text)
+    return out, bool(tags)
 
 
 def _redact_meta_value(value: Any) -> Tuple[Any, bool]:

@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     publication_declared,
     PluginRuntime,
+    _read_regular,
     decode_text,
     is_low_signal_empty,
     now_ms,
@@ -43,6 +44,7 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-obsidian"
 SOURCE_NS = "notes.obsidian"
 DEFAULT_PRIVACY = "shareable"
+MAX_OBSIDIAN_CONFIG_BYTES = 2 * 1024 * 1024  # 2 MiB
 PARSER_VERSION = 3
 MAX_CHECKPOINT_ENTRIES = 50000
 MAX_INVENTORY_FILES = 50000
@@ -175,10 +177,11 @@ def discover_vaults(configured_paths: List[str]) -> List[Tuple[str, Path]]:
         candidates.append(Path(appdata) / "obsidian" / "obsidian.json")
 
     for cfg_file in candidates:
-        if not cfg_file.is_file():
-            continue
         try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+            raw_bytes = _read_regular(cfg_file, max_bytes=MAX_OBSIDIAN_CONFIG_BYTES)
+            if raw_bytes is None:
+                continue
+            data = json.loads(raw_bytes.decode("utf-8-sig"))
             if not isinstance(data, dict):
                 continue
             vaults = data.get("vaults") or {}
@@ -186,7 +189,7 @@ def discover_vaults(configured_paths: List[str]) -> List[Tuple[str, Path]]:
                 for entry in vaults.values():
                     if isinstance(entry, dict) and isinstance(entry.get("path"), str):
                         _add(Path(entry["path"]))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             continue
     return found
 

@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
+    _read_regular,
     now_ms,
     backup_invalid as _backup_invalid_config,
     fully_acknowledged as _is_ingest_acked,
@@ -37,6 +38,7 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-lark-im"
 SOURCE_NS = "im.lark"
 DEFAULT_PRIVACY = "local_only"
+MAX_ALLOWLIST_BYTES = 2 * 1024 * 1024  # 2 MiB
 TTL_14D_MS = 14 * 24 * 3600 * 1000
 OVERLAP_MS = 5 * 60 * 1000  # 5-minute cursor overlap to catch recent edits/recalls
 RESUME_CURSOR_TTL_MS = 24 * 3600 * 1000  # expire stale pagination tokens after 24h
@@ -390,14 +392,15 @@ def _extract_commitment_and_deadlines(text: str) -> Tuple[Optional[str], List[st
 def _load_project_map(data_dir: Path) -> Dict[str, str]:
     """Read optional session->project mappings from chat_allowlist.json fail-safely (never upgrades privacy)."""
     path = data_dir / "inbox" / "chat" / "chat_allowlist.json"
-    if not path.is_file() or path.is_symlink():
-        return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_bytes = _read_regular(path, max_bytes=MAX_ALLOWLIST_BYTES)
+        if raw_bytes is None:
+            return {}
+        raw = json.loads(raw_bytes.decode("utf-8"))
         pmap = raw.get("project_map") if isinstance(raw, dict) else None
         if isinstance(pmap, dict):
             return {str(k): str(v) for k, v in pmap.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return {}
     return {}
 

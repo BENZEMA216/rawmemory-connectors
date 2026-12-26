@@ -21,7 +21,6 @@ import json
 import platform
 import re
 import shutil
-import stat
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -31,6 +30,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
+    _read_regular,
     iter_files_limited,
     now_ms,
     parse_csv_list,
@@ -42,6 +42,7 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-apple-calendar"
 SOURCE_NS = "calendar.local"
 DEFAULT_PRIVACY = "shareable"
+MAX_ICS_BYTES = 8 * 1024 * 1024  # 8 MiB
 ONE_HOUR_MS = 3600 * 1000
 TWO_HOURS_MS = 2 * 3600 * 1000
 ONE_DAY_MS = 24 * 3600 * 1000
@@ -104,16 +105,11 @@ def _unescape_ics(val: str) -> str:
 def parse_ics_file(path: Path) -> List[Dict[str, Any]]:
     """Minimal pure-stdlib RFC 5545 VEVENT parser."""
     try:
-        st = path.lstat()
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_size > 8 * 1024 * 1024
-            or getattr(st, "st_flags", 0) & 0x40000000
-            or (st.st_size > 0 and getattr(st, "st_blocks", 1) == 0)
-        ):
+        raw_bytes = _read_regular(path, max_bytes=MAX_ICS_BYTES)
+        if raw_bytes is None:
             return []
-        raw = path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
+        raw = raw_bytes.decode("utf-8", errors="ignore")
+    except (OSError, RuntimeError):
         return []
     cal_name = path.stem
     events: List[Dict[str, Any]] = []
