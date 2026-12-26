@@ -57,7 +57,7 @@ class TestMailV2Contract(unittest.TestCase):
     def test_mail_v2_manifest_contract(self) -> None:
         manifest = json.loads((ROOT / "plugins/rawmemory-connector-mail/manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], 2)
-        self.assertEqual(manifest["version"], "0.3.0")
+        self.assertEqual(manifest["version"], "0.3.1")
         self.assertEqual(manifest["source_namespace"], "email.local")
         self.assertEqual(manifest["default_privacy"], "local_only")
         self.assertEqual(manifest["consumption_mode"], "hybrid")

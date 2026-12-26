@@ -2,7 +2,7 @@
   "schema_version": 2,
   "id": "rawmemory-connector-lark-docs",
   "name": "飞书云文档与 Wiki 连接器 (v2)",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-lark-docs",

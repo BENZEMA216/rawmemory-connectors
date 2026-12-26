@@ -8,7 +8,7 @@ Works BOTH:
 Usage:
   python3 scripts/verify_and_pack.py sync-sdk
   python3 scripts/verify_and_pack.py verify [--plugin <id>]
-  python3 scripts/verify_and_pack.py pack [--version 0.3.0] [--repo https://github.com/BENZEMA216/rawmemory-connectors]
+  python3 scripts/verify_and_pack.py pack [--version 0.3.1] [--repo https://github.com/BENZEMA216/rawmemory-connectors]
 """
 
 from __future__ import annotations

@@ -32,7 +32,7 @@
 
 ---
 
-## Flagship v2 Connectors (`v0.3.0` · Context Contract)
+## Flagship v2 Connectors (`v0.3.1` · Context Contract)
 
 | Plugin ID | Source Namespace | Mode | TTL | Default Privacy | Upstream Mechanism |
 | --- | --- | --- | --- | --- | --- |
@@ -40,9 +40,9 @@
 | `rawmemory-connector-github` | `dev.github` | `hybrid` | `336h` | `shareable` | Official local `gh` CLI (authored/reviewed PRs, issues, commits, workflow runs, releases & low-signal stars) with open/closed `valid_until` TTL |
 | `rawmemory-connector-apple-calendar` | `calendar.local` | `live_state` | `336h` | `shareable` | Local `.ics` folders + macOS Calendar/Reminders JXA (`osascript`) with `valid_until = t_end + 2h` live context expiration |
 
-## Full `v0.3.0` v2 Release Set (13 Connectors)
+## Full `v0.3.1` v2 Release Set (13 Connectors)
 
-All 13 v2 (`schema_version: 2`) connectors below are verified in conformance testing and included in [release-set.json](release-set.json) at `v0.3.0`:
+All 13 v2 (`schema_version: 2`) connectors below are verified in conformance testing and included in [release-set.json](release-set.json) at `v0.3.1`:
 
 | Directory suffix | Source | Mode | Default privacy | What to check |
 | --- | --- | --- | --- | --- |
@@ -57,7 +57,7 @@ All 13 v2 (`schema_version: 2`) connectors below are verified in conformance tes
 | [mail](plugins/rawmemory-connector-mail) | `email.local` | hybrid | local_only | Selected mailboxes, thread identity and attachments |
 | [things](plugins/rawmemory-connector-things) | `tasks.things` | hybrid | shareable | Due dates, completion and cancellation |
 
-> **Deprecated legacy connector excluded from `release-set.json`**: `rawmemory-connector-lark` (`v0.1.1`, `schema_version: 1`) also claimed `im.lark` and is intentionally **excluded** from the `v0.3.0` release set to prevent a `source_namespace: "im.lark"` collision with `rawmemory-connector-lark-im`. Use the split v2 connectors (`lark-im`, `lark-calendar`, `lark-docs`, `lark-meetings`) instead. Review any change from `local_only` in Workbench before using records in an agent.
+> **Deprecated legacy connector excluded from `release-set.json`**: `rawmemory-connector-lark` (`v0.1.1`, `schema_version: 1`) also claimed `im.lark` and is intentionally **excluded** from the `v0.3.1` release set to prevent a `source_namespace: "im.lark"` collision with `rawmemory-connector-lark-im`. Use the split v2 connectors (`lark-im`, `lark-calendar`, `lark-docs`, `lark-meetings`) instead. Review any change from `local_only` in Workbench before using records in an agent.
 
 ## Browser profiles
 
@@ -85,9 +85,9 @@ Every pull request runs `.github/workflows/conformance.yml` across **Python 3.9+
 
 See [PLUGIN_RULES.md](PLUGIN_RULES.md) for the complete contributor guide.
 
-## Preparing the 0.3.0 candidate
+## Preparing the 0.3.1 candidate
 
-Run `make verify`, `make verify-core` and `make pack`. All fourteen source directories run through conformance; the 13 validated v2 connectors in `release-set.json` (with unique `source_namespace` values, explicitly excluding legacy `rawmemory-connector-lark`) are packaged at `v0.3.0`. The version must match each embedded manifest. Each candidate contains two runtime scripts, its README, its manifest and the listed synthetic fixtures. Compare the archive hashes with a second build using the same toolchain, then use the exact verified bytes for any release.
+Run `make verify`, `make verify-core` and `make pack`. All fourteen source directories run through conformance; the 13 validated v2 connectors in `release-set.json` (with unique `source_namespace` values, explicitly excluding legacy `rawmemory-connector-lark`) are packaged at `v0.3.1`. The version must match each embedded manifest. Each candidate contains two runtime scripts, its README, its manifest and the listed synthetic fixtures. Compare the archive hashes with a second build using the same toolchain, then use the exact verified bytes for any release.
 
 A successful sync requires a 2xx response and a complete, nonnegative accounting of each item. The SDK rejects non-loopback destinations, redirects, malformed pause files and partial receipts. Logs omit HTTP error bodies. The checkpoint uses the state directory supplied by the host when available.
 
