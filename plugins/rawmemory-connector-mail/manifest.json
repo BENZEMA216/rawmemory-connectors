@@ -2,7 +2,7 @@
   "schema_version": 2,
   "id": "rawmemory-connector-mail",
   "name": "邮件连接器 (.eml / .mbox / Apple Mail / Gmail & 飞书邮箱 CLI)",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-mail",

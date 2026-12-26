@@ -1,5 +1,5 @@
 {
-  "version": "0.3.0",
+  "version": "0.3.1",
   "excluded_legacy": {
     "rawmemory-connector-lark": "Deprecated v0.1.1 schema_version=1 connector; collides on source_namespace 'im.lark' with v2 rawmemory-connector-lark-im (and split lark-calendar / lark-docs / lark-meetings)."
   },

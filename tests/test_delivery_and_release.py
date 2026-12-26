@@ -167,12 +167,12 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.sdk._loopback_endpoint(url)
         selected = json.loads((ROOT / "release-set.json").read_text())
-        self.assertEqual(selected["version"], "0.3.0")
+        self.assertEqual(selected["version"], "0.3.1")
         self.assertEqual(len(selected["plugins"]), 13)
         self.assertIn("rawmemory-connector-lark-im", selected["plugins"])
         self.assertNotIn("rawmemory-connector-lark", selected["plugins"])
         version, members = self.verifier.validate_release_set(selected)
-        self.assertEqual(version, "0.3.0")
+        self.assertEqual(version, "0.3.1")
         self.assertEqual(len(members), 13)
         namespaces = [
             json.loads((directory / "manifest.json").read_text(encoding="utf-8"))["source_namespace"]
@@ -210,13 +210,13 @@ class DeliveryTests(unittest.TestCase):
                 (pdir / "scripts/rm_plugin_sdk.py").write_text("pass\n", encoding="utf-8")
                 (pdir / "fixtures/sample.json").write_text("{}\n", encoding="utf-8")
                 (pdir / "manifest.json").write_text(
-                    json.dumps({"id": name, "version": "0.3.0", "schema_version": 2, "source_namespace": "im.lark"}),
+                    json.dumps({"id": name, "version": "0.3.1", "schema_version": 2, "source_namespace": "im.lark"}),
                     encoding="utf-8",
                 )
             with self.assertRaisesRegex(ValueError, "Duplicate source_namespace 'im.lark'"):
                 self.verifier.validate_release_set(
                     {
-                        "version": "0.3.0",
+                        "version": "0.3.1",
                         "plugins": {
                             "plugin-a": ["fixtures/sample.json"],
                             "plugin-b": ["fixtures/sample.json"],
