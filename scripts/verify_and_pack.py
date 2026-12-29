@@ -8,7 +8,7 @@ Works BOTH:
 Usage:
   python3 scripts/verify_and_pack.py sync-sdk
   python3 scripts/verify_and_pack.py verify [--plugin <id>]
-  python3 scripts/verify_and_pack.py pack [--version 0.3.3] [--repo https://github.com/BENZEMA216/rawmemory-connectors]
+  python3 scripts/verify_and_pack.py pack [--version 0.3.4] [--repo https://github.com/BENZEMA216/rawmemory-connectors]
 """
 
 from __future__ import annotations
@@ -211,6 +211,25 @@ def cmd_sync_sdk() -> int:
     return 0
 
 
+def _receipt_matches(stdout, batches):
+    """Independently check each fixture run against the loopback server's own totals."""
+    try:
+        summary = json.loads(stdout)
+    except ValueError:
+        return False
+    if not isinstance(summary, dict):
+        return False
+    receipt, ingest = summary.get("capture_receipt"), summary.get("ingest")
+    if (not isinstance(receipt, dict) or not isinstance(ingest, dict)
+            or receipt.get("schema") != "capture-receipt-v1"
+            or receipt.get("scope") not in ("incremental", "snapshot", "sample")):
+        return False
+    totals = {key: sum(batch[key] for batch in batches)
+              for key in ("created", "updated", "existing", "deleted_skipped")}
+    totals["submitted"] = sum(totals.values())
+    return all(type(obj.get(k)) is int and obj[k] == v for obj in (ingest, receipt) for k, v in totals.items())
+
+
 def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str, Any]:
     errors: List[str] = []
     checks: List[Dict[str, Any]] = []
@@ -253,7 +272,7 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
         record("manifest_schema", True, f"{pid} v{version} ({ns})")
 
     if ver_tuple >= (0, 2, 0):
-        limits = {"max_body_chars": (512, 262144), "rate_cap_per_sync": (10, 10000)}
+        limits = {"max_body_chars": (512, 2 * 1024 * 1024), "rate_cap_per_sync": (10, 10000)}
         if manifest.get("schema_version") != 2:
             record("schema_version", False, "v0.2+ requires schema_version 2")
         for key, (lo, hi) in limits.items():
@@ -376,6 +395,8 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
             if p1.returncode != 0:
                 record("sandbox_sync_pass1", False, f"rc={p1.returncode} err={(p1.stderr or p1.stdout).strip()[:240]}")
             else:
+                record("capture_receipt_pass1", _receipt_matches(p1.stdout, sandbox.batch_results),
+                       "capture receipt must match initial Hub deliveries")
                 p1_created = sum(r["created"] for r in sandbox.batch_results)
                 metrics["pass1_created"] = p1_created
                 metrics["pass1_events"] = len(sandbox.events)
@@ -426,6 +447,8 @@ def verify_one_plugin(pdir: Path, python_bin: str = sys.executable) -> Dict[str,
                 if p2.returncode != 0:
                     record("idempotency_pass2", False, f"rc={p2.returncode} err={(p2.stderr or p2.stdout).strip()[:240]}")
                 else:
+                    record("capture_receipt_pass2", _receipt_matches(p2.stdout, sandbox.batch_results[before_batches:]),
+                           "capture receipt must match repeated Hub deliveries")
                     p2_created = sum(r["created"] for r in sandbox.batch_results[before_batches:])
                     p2_updated = sum(r["updated"] for r in sandbox.batch_results[before_batches:])
                     p2_existing = sum(r["existing"] for r in sandbox.batch_results[before_batches:])

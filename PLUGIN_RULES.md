@@ -43,6 +43,56 @@ Every connector plugin in this repository is governed by **7 mandatory engineeri
    - Read-only access via OS-sanctioned APIs, official CLIs, or explicit local file exports only (zero database decryption, zero memory hooking).
    - Every `manifest.json` MUST include an accurate `disclaimer` and `settings_schema`.
 
+## Capture receipts and local reference inventories
+
+Use one `PluginRuntime` per sync. Pass the unmodified `post_events` result
+to `emit_summary`. The SDK reports `capture_receipt` alongside `ingest` for
+`ok` or `degraded` runs with balanced nonnegative counts. The schema is
+`capture-receipt-v1`. The verifier compares both fixture runs with the
+loopback server's independent counts. An empty acknowledged batch says
+nothing about the size of the remote population.
+
+- Set `capture_scope` to `incremental` (default), `sample` for a bounded
+  query, or `snapshot` for a snapshot. No scope attests to completeness.
+- Optional `capture_counts` accepts `discovered`, `read`, `parsed`,
+  `filtered`, `pending`, `failed`, `excluded`, `unavailable` and `truncated`.
+  Supply only observed counts. The SDK counts body truncation during
+  event construction, before paging and deduplication.
+- Optional `capture_limits` accepts `source_cap`, `cloud_placeholder`,
+  `pagination`, `unreadable`, `time_budget`, `partial` and `content_truncated`.
+  The SDK adds observed pagination, truncation and degraded status.
+  Never send identifiers, paths or text in this field.
+- The host may provide a one-run correlation marker. The runtime consumes it
+  at startup and forwards it only to loopback batch delivery. It confers
+  no permissions. Keep it out of logs, subprocesses, events and checkpoints.
+
+For a separate local audit, use an independent, authorized source inventory.
+Keep the returned object local and out of stdout, sync receipts and checkpoints.
+It contains hashed native identities and hashes of exact selected strings.
+Treat these digests as sensitive. The optional version is literal source
+metadata. Omit it when unavailable. For excluded, withdrawn or expired
+records provide only `source_id` and `state`.
+
+```python
+from rm_plugin_sdk import build_capture_reference
+
+reference = build_capture_reference(
+    source="docs.sample", connector="rawmemory-connector-example",
+    since_ms=1700000000000, through_ms=1700000001000, snapshot_ms=1700000002000,
+    total=2, complete=False,
+    items=[
+        {"source_id": "native-a", "t_start": 1700000000100, "kind": "note", "body": "Sample"},
+        {"source_id": "native-b", "state": "excluded"},
+    ],
+)
+```
+
+Use the same native identifier as `provenance.source_id`. Derive these items
+directly from the source. A successful sync, a checkpoint, or an index
+cannot establish an independent inventory. Set `complete=True` only when the
+source proves exhaustive enumeration of the closed interval. The default
+is false.
+
 ## Local Developer Workflow
 
 ```bash
@@ -61,3 +111,16 @@ make verify-core
 # 5. Package deterministic `.rmplugin` archives + SHA256SUMS + registry snippet
 make pack
 ```
+
+## Large events
+
+A v2 manifest may declare `max_body_chars` from 512 through 2,097,152 on
+a compatible host. Keep the source's existing byte, file type, and permission
+checks separate. A higher character ceiling alone grants no larger source
+selection. Upgrade the host first if a plugin declares more than 262,144
+characters. Earlier hosts reject that manifest.
+
+The SDK batches events by the smaller of the requested event count and a
+2 MiB encoded request target. A single larger event travels alone, intact,
+up to the 16 MiB request limit. An over-limit event or a missing acknowledgement
+stops the run before its checkpoint is saved. Replays reuse native identities.

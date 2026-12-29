@@ -120,9 +120,10 @@ class TestObsidianStallFixAndEnrichment(unittest.TestCase):
         cfg = {"vault_paths": [str(vault)], "max_files": 4}
 
         # Backfill all 12 notes in 3 ticks (4 per tick)
-        for _ in range(3):
+        for page in range(3):
             rep = self._run_obsidian_subproc(cfg, server.base_url)
-            self.assertEqual(rep["status"], "ok")
+            self.assertEqual(rep["status"], "degraded" if page < 2 else "ok")
+            self.assertEqual("vault_delivery_pending" in rep["notes"], page < 2)
         self.assertEqual(len(server.seen_hashes), 12)
 
         # Pass 2 steady-state idle tick advances rolling offset without emitting duplicates
@@ -266,12 +267,16 @@ class TestObsidianStallFixAndEnrichment(unittest.TestCase):
             ), mock.patch.object(
                 self.obs.PluginRuntime,
                 "post_events",
-                return_value={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
+                return_value={"submitted": 0, "created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0},
             ), mock.patch.object(sys, "argv", ["sync.py"]), redirect_stdout(out):
                 self.assertEqual(self.obs.main(), 0)
             rep = json.loads(out.getvalue())
             self.assertEqual(rep["status"], "degraded")
             self.assertEqual(rep["dataless_skipped"], 42)
+            receipt = rep["capture_receipt"]
+            self.assertEqual(receipt["unavailable"], 42)
+            self.assertEqual(receipt["read"], 0)
+            self.assertIn("cloud_placeholder", receipt["limits"])
             self.assertTrue(any("dataless_skipped=42" in n for n in rep["notes"]))
             self.assertTrue(any("icloud_dataless_only_vaults=1" in n for n in rep["notes"]))
 

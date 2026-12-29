@@ -26,12 +26,16 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     PluginRuntime,
+    read_state,
+    MAX_CONFIG_BYTES,
+    fully_acknowledged,
     is_low_signal_empty,
     now_ms,
     parse_csv_list,
@@ -51,7 +55,7 @@ GH_RETRY_BACKOFF_S = 0.4
 GH_SEARCH_MAX_CONCURRENCY = 1
 GH_SECONDARY_RATE_LIMIT_BACKOFF_S = 1.0
 GH_SECONDARY_RATE_LIMIT_JITTER_S = 0.5
-_FEED_KEYS = frozenset({"prs", "reviewed_prs", "issues", "commits", "stars", "workflow_runs", "releases"})
+_FEED_KEYS = frozenset({"prs", "reviewed_prs", "issues", "commits", "repo_commits", "stars", "workflow_runs", "releases"})
 CLOSED_STATES = frozenset({"closed", "merged"})
 _GH_AUTH_ERROR_MARKERS = (
     "gh auth login",
@@ -843,7 +847,6 @@ def _gh_json(
     executor: Any = None,
     semaphore: Optional[threading.Semaphore] = None,
     list_key: Optional[str] = None,
-    allow_not_found: bool = False,
     max_retries: Optional[int] = None,
     retry_backoff_s: Optional[float] = None,
 ) -> Any:
@@ -855,7 +858,6 @@ def _gh_json(
             timeout_s,
             semaphore=semaphore,
             list_key=list_key,
-            allow_not_found=allow_not_found,
             max_retries=max_retries,
             retry_backoff_s=retry_backoff_s,
         )
@@ -868,8 +870,6 @@ def _gh_json(
         else:
             rc, out, err = run_cmd_safe(["gh", *args], timeout_s=timeout_s)
         if rc != 0:
-            if allow_not_found and "http 404" in (err or "").lower():
-                return []
             code, retryable = _classify_gh_error(rc, err)
             if retryable and attempt < retries:
                 if code == "rate_limited":
@@ -893,6 +893,13 @@ def _gh_json(
     return "unavailable"
 
 
+def _repo_slug(value: Any) -> str:
+    clean = value.strip().removesuffix(".git") if isinstance(value, str) else ""
+    if not _REPO_SLUG_RE.fullmatch(clean) or any(part in (".", "..") for part in clean.split("/")):
+        return ""
+    return clean
+
+
 def _select_target_repos(
     configured: Sequence[str],
     discovered_from_events: Sequence[str],
@@ -903,9 +910,9 @@ def _select_target_repos(
     seen = set()
 
     def _add(raw: str) -> None:
-        clean = str(raw or "").strip().removesuffix(".git")
+        clean = _repo_slug(raw)
         low = clean.lower()
-        if not clean or not _REPO_SLUG_RE.match(clean) or low in seen:
+        if not clean or low in seen:
             return
         seen.add(low)
         out.append(clean)
@@ -929,10 +936,166 @@ def _select_target_repos(
     return out
 
 
+def _check_account(rt: PluginRuntime, expected: Any) -> bool:
+    """Optional account pin. Never report or checkpoint CLI output or account IDs."""
+    if expected == "":
+        return True
+    reason = "invalid_account_setting"
+    if isinstance(expected, str) and re.fullmatch(r"[1-9][0-9]{0,19}", expected.strip()):
+        rc, out, err = run_cmd_safe(["gh", "api", "user", "--jq", ".id"], timeout_s=8.0)
+        if rc:
+            reason, _ = _classify_gh_error(rc, err)
+        elif out.strip() == expected.strip():
+            return True
+        else:
+            reason = "account_mismatch" if re.fullmatch(r"[1-9][0-9]{0,19}", out.strip()) else "invalid_response"
+    rt.emit_summary(
+        status="auth_required" if reason in {"account_mismatch", "auth_required"} else "degraded",
+        ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
+        notes=["github_" + reason],
+    )
+    return False
+
+
+COMMIT_PAGE_SIZE = 100
+COMMIT_WINDOW_MS = 30 * 86400000
+
+
+def _account_digest(rt: PluginRuntime) -> str:
+    rt.ensure_active()
+    rc, raw, _ = run_cmd_safe(["gh", "api", "user", "--jq", ".id"], timeout_s=8)
+    return sha256_text(raw.strip()) if rc == 0 and re.fullmatch(r"[1-9][0-9]{0,19}", raw.strip()) else ""
+
+
+def _personal_window(cursor, account, now):
+    """Resume only an acknowledged personal search window for this CLI identity."""
+    if not isinstance(cursor, dict) or set(cursor) != {"account", "floor", "since", "until", "head", "fresh"}:
+        return False
+    if not account or cursor["account"] != account or type(cursor["fresh"]) is not bool:
+        return False
+    if any(type(cursor[k]) is not int or not 0 < cursor[k] <= now for k in ("floor", "since", "until", "head")):
+        return False
+    return cursor["floor"] <= cursor["since"] <= cursor["until"] <= cursor["head"]
+
+
+def _personal_advance(cursor, account, started, dates, limit, retry):
+    """Use inclusive seconds. Never skip unseen commits sharing a page boundary."""
+    if cursor and cursor["fresh"]:
+        return dict(cursor, fresh=False)
+    if retry:
+        if len(dates) < limit:
+            return dict(cursor, since=cursor["head"], until=cursor["head"])
+        # A full second cannot be split using search alone. Keep the gap
+        # open and interleave fresh samples so new work is never starved.
+        return dict(cursor, since=min(dates[-1], cursor["until"] - 1), fresh=True)
+    if not dates:
+        return cursor
+    if not cursor:
+        return dict(account=account, floor=started, since=started, until=started, head=started, fresh=False)
+    head = max(cursor["head"], max(dates))
+    if len(dates) == limit and min(dates) >= cursor["since"] and head > cursor["since"]:
+        return dict(cursor, until=head, head=head)
+    return dict(cursor, since=head, until=head, head=head)
+
+
+def _commit_page(rt, repo, previous, project_map):
+    """Read one page from a fixed default-branch snapshot. Never follow response links."""
+    rt.ensure_active()
+    now = now_ms()
+    base = f"repos/{repo}/commits"
+    page = previous.get("page", 1)
+    if type(page) is not int or not 1 <= page <= 1000000:
+        return [], None, "invalid_cursor"
+    if page == 1:
+        # Resolve the head separately. Resuming by page against a moving branch
+        # would shift offsets and miss commits on a force push.
+        rc, raw, err = run_cmd_safe(["gh", "api", base + "?per_page=1", "--jq", ".[0].sha"], timeout_s=8)
+        if rc:
+            return [], None, _classify_gh_error(rc, err)[0]
+        head, since = raw.strip(), now - COMMIT_WINDOW_MS
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            return [], None, "invalid_response"
+        if previous.get("complete") == sha256_text(head):
+            return [], previous, ""
+    else:
+        head, since = previous.get("head"), previous.get("since")
+        if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or type(since) is not int or not 0 < since < now):
+            return [], None, "invalid_cursor"
+        # A stalled run must not grant access to an arbitrarily old history.
+        if since < now - COMMIT_WINDOW_MS - 86400000:
+            return _commit_page(rt, repo, {}, project_map)
+    start = datetime.fromtimestamp(since / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rt.ensure_active()
+    rows = _gh_json(["api", f"{base}?sha={head}&since={start}&per_page={COMMIT_PAGE_SIZE}&page={page}"])
+    if not isinstance(rows, list):
+        return [], None, rows
+    if len(rows) > COMMIT_PAGE_SIZE:
+        return [], None, "invalid_response"
+    seen = set()
+    scoped = []
+    for row in rows:
+        sha = row.get("sha")
+        commit = row.get("commit")
+        if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or sha in seen
+                or not isinstance(commit, dict) or not isinstance(commit.get("message"), str)
+                or not isinstance(commit.get("committer"), dict)):
+            return [], None, "invalid_response"
+        uri = f"https://api.github.com/{base}/{sha}"
+        if not isinstance(row.get("url"), str) or row["url"].casefold() != uri.casefold():
+            return [], None, "repo_mismatch"
+        actual = row["url"].split("/")[4:6]
+        timestamp = parse_iso_to_ms(commit["committer"].get("date"), 0)
+        if timestamp <= 0:
+            return [], None, "invalid_response"
+        seen.add(sha)
+        if not now - COMMIT_WINDOW_MS <= timestamp <= now:
+            continue
+        canonical = "/".join(actual)
+        scoped.append({
+            "sha": sha, "repository": {"full_name": canonical},
+            "commit": commit, "author": row.get("author"),
+            "url": f"https://github.com/{canonical}/commit/{sha}",
+        })
+    items = build_commit_events(rt, scoped, project_map=project_map)
+    if len(items) != len(scoped):
+        return [], None, "incomplete_rows"
+    if len(rows) == COMMIT_PAGE_SIZE:
+        fingerprint = sha256_text("".join(sorted(seen)))
+        if previous.get("fingerprint") == fingerprint:
+            return [], None, "repeated_page"
+        cursor = {"head": head, "since": since, "page": page + 1, "fingerprint": fingerprint}
+    else:
+        cursor = {"complete": sha256_text(head)}
+    return items, cursor, ""
+
+
+
+class SelectedRuntime(PluginRuntime):
+    """Keep the independent SDK's privacy handling and recheck scope during this run."""
+    _selection = None
+
+    def load_config(self, defaults):
+        self._selection = read_state(self.config_path, max_bytes=MAX_CONFIG_BYTES)
+        config = super().load_config(defaults)
+        self.ensure_active()
+        return config
+
+    def ensure_active(self):
+        super().ensure_active()
+        if self._selection is not None:
+            if self._selection != read_state(self.config_path, max_bytes=MAX_CONFIG_BYTES):
+                raise RuntimeError("Connector selection changed")
+            state = read_state(self.data_dir / "plugins" / "plugins_state.json")
+            if state and state.get("enabled", {}).get(self.plugin_id) is not True:
+                raise RuntimeError("Connector disabled")
+
+
 def main() -> int:
-    rt = PluginRuntime(PLUGIN_ID, SOURCE_NS, DEFAULT_PRIVACY)
+    rt = SelectedRuntime(PLUGIN_ID, SOURCE_NS, DEFAULT_PRIVACY)
     cfg = rt.load_config(
         {
+            "expected_user_id": "",
             "sync_prs": True,
             "sync_issues": True,
             "sync_commits": True,
@@ -983,8 +1146,25 @@ def main() -> int:
         max_repos = 8
 
     configured_repos = parse_csv_list(cfg.get("repos"))
+    selected = cfg.get("commit_repos", [])
+    if not isinstance(selected, list) or len(selected) > 8 or any(
+        not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", r)
+        or r.casefold().endswith(".git") for r in selected
+    ):
+        rt.emit_summary(status="degraded", notes=["github_invalid_commit_repos"])
+        return 0
+    commit_repos = list(dict.fromkeys(repo.casefold() for repo in selected))
     want_workflows = cfg.get("sync_workflows") is True
     want_releases = cfg.get("sync_releases") is True
+    raw_repos = cfg.get("repos")
+    if (want_workflows or want_releases) and (
+        not isinstance(raw_repos, (str, list))
+        or (isinstance(raw_repos, list) and any(not isinstance(r, str) or not r.strip() for r in raw_repos))
+        or (isinstance(raw_repos, str) and raw_repos.strip() and not configured_repos)
+    ):
+        # An unreadable selection must never fall through to account-wide discovery.
+        rt.emit_summary(status="degraded", notes=["github_invalid_repos"])
+        return 0
 
     checkpoint = rt.load_checkpoint()
     known_stars = checkpoint.get("star_times")
@@ -1015,6 +1195,7 @@ def main() -> int:
         "stars": 0,
     }
 
+    limits: List[str] = []
     queries: Dict[str, List[str]] = {}
     pr_options = [
         "@me",
@@ -1065,6 +1246,34 @@ def main() -> int:
             f"user/repos?per_page={max_repos}&sort=pushed&direction=desc&affiliation=owner,collaborator,organization_member",
         ]
 
+    if not queries and not (want_workflows or want_releases or commit_repos):
+        rt.emit_summary(
+            status="not_configured",
+            ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
+            notes=["github_no_feeds_selected"],
+        )
+        return 0
+
+    expected = cfg.get("expected_user_id")
+    if not _check_account(rt, expected):
+        return 0
+    started = now_ms() // 1000
+    personal = "commits" in queries
+    account = _account_digest(rt) if commit_repos or personal else ""
+    cursor = checkpoint.get("personal_search") if personal else None
+    if personal and "personal_search" in checkpoint and not _personal_window(cursor, account, started):
+        rt.emit_summary(status="auth_required", notes=["github_verify_personal_scope"])
+        return 0
+    retry = bool(cursor and cursor["until"] > cursor["since"] and not cursor["fresh"])
+    if retry:
+        bounds = [datetime.fromtimestamp(cursor[k], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                  for k in ("since", "until")]
+        queries["commits"].extend(["--order", "asc", "committer-date:" + "..".join(bounds)])
+    personal_dates, personal_ids = [], set()
+    personal_valid = True
+    if commit_repos and (not account or checkpoint.get("commit_account", account) != account):
+        rt.emit_summary(status="auth_required", notes=["github_verify_account"])
+        return 0
     discovered_repos: List[str] = []
     pushed_repos: List[Dict[str, Any]] = []
 
@@ -1089,10 +1298,16 @@ def main() -> int:
             notes.append(f"{name}_{rows or 'unavailable'}")
             failed_feeds.add(name)
             continue
+        if len(rows) >= (max_repos if name == "active_repos" else limit):
+            limits.append("source_cap")
         if name == "active_repos":
             pushed_repos = rows
+            if any(not _repo_slug(row.get("full_name") or row.get("nameWithOwner")) for row in rows):
+                failed_feeds.add(name)
+                notes.append("active_repos_invalid_response")
             continue
         healthy_feeds.add(name)
+        duplicates = 0
         if name in {"prs", "reviewed_prs"}:
             role = "authored" if name == "prs" else "reviewed"
             evs = []
@@ -1104,6 +1319,8 @@ def main() -> int:
                     repo_s = str((ev.get("context") or {}).get("repo") or "")
                     if repo_s:
                         discovered_repos.append(repo_s)
+                else:
+                    duplicates += 1
         elif name == "issues":
             evs = build_issue_events(rt, rows, project_map=pmap)
             for ev in evs:
@@ -1111,19 +1328,56 @@ def main() -> int:
                 if repo_s:
                     discovered_repos.append(repo_s)
         elif name == "commits":
+            if len(rows) > limit:
+                failed_feeds.add(name)
+                notes.append("personal_commits_oversize")
+                continue
+            if account:
+                for row in rows:
+                    commit = row.get("commit") or {}
+                    committer = commit.get("committer") if isinstance(commit, dict) else None
+                    stamp = parse_iso_to_ms(committer.get("date"), 0) if isinstance(committer, dict) else 0
+                    author = row.get("author")
+                    uid = author.get("id") if isinstance(author, dict) else None
+                    if not re.fullmatch(r"[0-9a-fA-F]{40}", str(row.get("sha") or "")) or not _repo_slug(_repo_name(row)):
+                        personal_valid = False
+                    if uid is not None and re.fullmatch(r"[1-9][0-9]{0,19}", str(uid)) and sha256_text(str(uid)) != account:
+                        rt.emit_summary(status="auth_required", notes=["github_verify_personal_scope"])
+                        return 0
+                    personal_dates.append(stamp // 1000)
+                if retry and (not personal_valid or personal_dates != sorted(personal_dates) or any(
+                    not cursor["since"] <= d <= cursor["until"] for d in personal_dates
+                )):
+                    failed_feeds.add(name)
+                    notes.append("personal_commits_invalid_page")
+                    continue
+            if len(rows) == limit:
+                # The personal feed is a recent sample, never a history proof.
+                notes.append("personal_commits_recent_limit")
             evs = build_commit_events(rt, rows, project_map=pmap)
-            for ev in evs:
+            personal_ids = {ev["provenance"]["source_id"] for ev in evs}
+            for ev in ([] if retry else evs):
                 repo_s = str((ev.get("context") or {}).get("repo") or "")
                 if repo_s:
                     discovered_repos.append(repo_s)
         else:
             evs = build_star_events(rt, rows, first_seen=star_times)
+        if len(evs) + duplicates != len(rows):
+            failed_feeds.add(name)
+            notes.append(f"{name}_incomplete_rows")
         events.extend(evs)
         counts[name] = len(evs)
 
     # Phase 2: per-repo Workflow/CI runs & Releases for active/configured repositories
     if want_workflows or want_releases:
         target_repos = _select_target_repos(configured_repos, discovered_repos, pushed_repos, max_repos)
+        invalid_repos = any(not _repo_slug(repo) for repo in configured_repos)
+        capped_repos = len({_repo_slug(r).casefold() for r in configured_repos} - {""}) > max_repos
+        if invalid_repos:
+            notes.append("github_invalid_repos")
+        if capped_repos:
+            limits.append("source_cap")
+            notes.append("github_repo_limit_reached")
         per_repo_limit = min(10, limit)
         repo_tasks: List[tuple] = []
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1137,7 +1391,6 @@ def main() -> int:
                                 ["api", f"repos/{repo}/actions/runs?per_page={per_repo_limit}"],
                                 executor=pool,
                                 list_key="workflow_runs",
-                                allow_not_found=True,
                             ),
                         )
                     )
@@ -1149,7 +1402,6 @@ def main() -> int:
                             _gh_json(
                                 ["api", f"repos/{repo}/releases?per_page={per_repo_limit}"],
                                 executor=pool,
-                                allow_not_found=True,
                             ),
                         )
                     )
@@ -1162,21 +1414,97 @@ def main() -> int:
                 if code not in notes:
                     notes.append(code)
                 continue
+            if len(rows) >= per_repo_limit:
+                limits.append("source_cap")
+            # REST workflow runs and releases have stable positive IDs. Never
+            # fabricate a generic workflow from an empty or cross-repository row.
+            scoped = [
+                row for row in rows
+                if type(row.get("id")) is int and row["id"] > 0
+                and _repo_name(row, fallback=repo).casefold() == repo.casefold()
+            ]
             if kind_key == "workflow_runs":
-                evs = build_workflow_run_events(rt, rows, repo_override=repo, project_map=pmap)
+                evs = build_workflow_run_events(rt, scoped, repo_override=repo, project_map=pmap)
             else:
-                evs = build_release_events(rt, rows, repo_override=repo, project_map=pmap)
+                evs = build_release_events(rt, scoped, repo_override=repo, project_map=pmap)
+            if len(evs) != len(rows):
+                failed_feeds.add(kind_key)
+                code = f"{kind_key}_incomplete_rows"
+                if code not in notes:
+                    notes.append(code)
             events.extend(evs)
             counts[kind_key] += len(evs)
 
-        repos_ready = bool(configured_repos) or ("active_repos" not in failed_feeds)
+        repos_ready = not invalid_repos and not capped_repos and "active_repos" not in failed_feeds
         if want_workflows and repos_ready and "workflow_runs" not in failed_feeds:
             healthy_feeds.add("workflow_runs")
         if want_releases and repos_ready and "releases" not in failed_feeds:
             healthy_feeds.add("releases")
 
+    # Repository history is separately approved. The personal @me query and
+    # workflow/release allowlist never authorize reading other authors.
+    history = {}
+    reserved = set()
+    if commit_repos:
+        keys = [sha256_text(repo) for repo in commit_repos]
+        saved = checkpoint.get("commit_pages", {})
+        if not isinstance(saved, dict) or not all(isinstance(v, dict) for v in saved.values()):
+            rt.emit_summary(status="degraded", notes=["repo_commits_invalid_cursor"])
+            return 0
+        history = {key: saved.get(key, {}) for key in keys}
+        turn = checkpoint.get("commit_turn", 0)
+        index = turn % len(keys) if type(turn) is int and turn >= 0 else 0
+        key = keys[index]
+        page_events, cursor, problem = _commit_page(rt, commit_repos[index], history[key], pmap)
+        if problem:
+            notes.append("repo_commits_" + problem)
+            failed_feeds.add("repo_commits")
+        else:
+            # The same commit can arrive in the personal and repository feeds.
+            present = {ev["provenance"]["source_id"] for ev in events if ev["kind"] == "commit"}
+            added = [ev for ev in page_events if ev["provenance"]["source_id"] not in present]
+            reserved = {ev["provenance"]["source_id"] for ev in page_events}
+            events.extend(added)
+            counts["commits"] += len(added)
+            history[key] = cursor
+        if any("complete" not in state for state in history.values()):
+            limits.append("pagination")
+            notes.append("repo_commits_pending")
+        elif not problem:
+            healthy_feeds.add("repo_commits")
+
+    if not healthy_feeds and notes and all(n.endswith("_auth_required") for n in notes):
+        rt.emit_summary(
+            status="auth_required",
+            ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
+            notes=notes,
+        )
+        return 0
+    # Account selection can change while the per-feed requests are in flight.
+    if account and _account_digest(rt) != account:
+        rt.emit_summary(status="auth_required", notes=["github_verify_account"])
+        return 0
+    if not _check_account(rt, expected):
+        return 0
+
     pre_truncation_counts = dict(counts)
-    submitted_events, page_after = rt.bounded_page(events, checkpoint)
+    # Keep an opted-in repository page intact under a saturated legacy feed.
+    # Ordinary feeds continue rotating in the remaining delivery budget.
+    if reserved and len(events) > rt.rate_cap:
+        page_batch = [ev for ev in events if ev["provenance"]["source_id"] in reserved]
+        other = [ev for ev in events if ev["provenance"]["source_id"] not in reserved]
+        budget = rt.rate_cap
+        if len(page_batch) >= budget:
+            rt.emit_summary(status="degraded", notes=["repo_commits_insufficient_budget"])
+            return 0
+        try:
+            rt.rate_cap = budget - len(page_batch)
+            selected_other, page_after = rt.bounded_page(other, checkpoint)
+        finally:
+            rt.rate_cap = budget
+        submitted_events = page_batch + selected_other
+    else:
+        submitted_events, page_after = rt.bounded_page(events, checkpoint)
     truncated_count = 0
     if len(events) > rt.rate_cap:
         truncated_count = len(events) - rt.rate_cap
@@ -1199,12 +1527,28 @@ def main() -> int:
                 submitted_counts["stars"] += 1
         counts = submitted_counts
 
-    hard_notes = [n for n in notes if not n.startswith("rate_cap_truncated:")]
     if page_after:
         sent = {sha256_text(ev["provenance"]["source_id"][8:].casefold())
                 for ev in submitted_events if ev["kind"] == "star"}
         star_times = {k: v for k, v in star_times.items() if k in (known_stars or {}) or k in sent}
     ingest = rt.post_events(submitted_events)
+    rt.ensure_active()
+    progress = {}
+    if commit_repos:
+        progress = {"commit_pages": history, "commit_account": account, "commit_turn": (index + 1) % len(keys)}
+    if personal:
+        delivered = {ev["provenance"]["source_id"] for ev in submitted_events if ev["kind"] == "commit"}
+        if (account and personal_valid and fully_acknowledged(ingest, len(submitted_events))
+                and "commits" in healthy_feeds - failed_feeds and personal_ids <= delivered
+                and len(personal_ids) == len(personal_dates)
+                and all(0 < d <= started for d in personal_dates)):
+            cursor = _personal_advance(cursor, account, started, personal_dates, limit, retry)
+        if cursor:
+            progress["personal_search"] = cursor
+            if cursor["until"] > cursor["since"]:
+                notes.append("personal_commits_pending")
+                limits.append("pagination")
+                healthy_feeds.discard("commits")
     sync_now = now_ms()
     for feed in sorted(healthy_feeds - failed_feeds):
         if feed in _FEED_KEYS and (not page_after or counts.get(feed, 0) == pre_truncation_counts.get(feed, 0)):
@@ -1212,16 +1556,28 @@ def main() -> int:
     rt.save_checkpoint(
         {
             "page_after": page_after,
-            "last_sync_ms": checkpoint.get("last_sync_ms", 0) if hard_notes or page_after else sync_now,
+            **progress,
+            "last_sync_ms": checkpoint.get("last_sync_ms", 0) if notes or page_after else sync_now,
             "feed_sync_ms": feed_sync_ms,
             "counts": counts,
             "star_times": dict(sorted(star_times.items(), key=lambda p: -p[1])[:1000]),
         }
     )
-    extra: Dict[str, Any] = {"counts": counts}
+    extra: Dict[str, Any] = {"counts": counts, "capture_health": {"fetched": len(events)}}
     if truncated_count > 0:
         extra["truncated_count"] = truncated_count
-    rt.emit_summary(status="degraded" if hard_notes else "ok", ingest=ingest, notes=notes, extra=extra)
+    # Personal and repository feeds may overlap. Count only the parsed candidates
+    # and actual deferrals, never infer a population from one page or a search cap.
+    progress_counts = {"parsed": len(events)}
+    if truncated_count:
+        progress_counts["pending"] = truncated_count
+    if failed_feeds:
+        limits.append("unreadable")
+    rt.emit_summary(
+        status="degraded" if notes else "ok", ingest=ingest, notes=notes, extra=extra,
+        capture_scope="sample" if queries or want_workflows or want_releases else "incremental",
+        capture_counts=progress_counts, capture_limits=limits,
+    )
     return 0
 
 

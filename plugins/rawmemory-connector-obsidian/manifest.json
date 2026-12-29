@@ -2,17 +2,17 @@
   "schema_version": 2,
   "id": "rawmemory-connector-obsidian",
   "name": "Obsidian 笔记连接器",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-obsidian",
   "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
   "description": "自动发现并增量同步本地 Obsidian Vault Markdown 笔记，解析 YAML Frontmatter、#标签、[[双向链接]] 与 H1 标题，直接激活核心预设的 notes.obsidian 数据源。",
-  "disclaimer": "本插件为社区维护的只读本地文件连接器，仅读取用户本机磁盘上的 Markdown 文件，不修改任何 Vault 内容，与 Obsidian 官方无从属关系。",
+  "disclaimer": "本插件为社区维护的只读本地文件连接器，仅读取用户本机磁盘上的 Markdown 文件，不修改任何 Vault 内容，与 Obsidian 官方无从属关系。仅在额外指定的库中，按需请求 macOS 下载 Markdown 占位文件。",
   "source_namespace": "notes.obsidian",
   "icon": "doc",
   "default_privacy": "shareable",
-  "max_body_chars": 120000,
+  "max_body_chars": 2097152,
   "rate_cap_per_sync": 2000,
   "consumption_mode": "narrative",
   "ui_views": [
@@ -71,6 +71,22 @@
       "description": "每个 Vault 独立子进程扫描超时（默认 8 秒，范围 1-30 秒），避免大仓库磁盘争抢误报超时同时隔离 iCloud/TCC 阻塞。",
       "default": "8",
       "group": "性能控制"
+    },
+    {
+      "key": "download_vault_paths",
+      "type": "string_list",
+      "label": "允许按需下载 Markdown 占位文件的已选库",
+      "description": "默认关闭。仅限上方已明确指定的绝对路径。每轮至多 3 篇，排除规则仍生效。",
+      "default": [],
+      "group": "Vault 范围"
+    },
+    {
+      "key": "reconcile_resident",
+      "type": "boolean",
+      "label": "空闲时补核常驻笔记",
+      "description": "默认关闭。启用后，每轮最多向本机重新提交 16 篇已入库笔记，保留撤回状态。",
+      "default": false,
+      "group": "Vault 范围"
     }
   ],
   "actions": [

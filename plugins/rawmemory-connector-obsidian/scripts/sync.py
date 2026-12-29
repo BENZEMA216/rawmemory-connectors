@@ -25,14 +25,16 @@ import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rm_plugin_sdk import (  # noqa: E402
     publication_declared,
-    PluginRuntime,
     _read_regular,
+    PluginRuntime,
+    read_state,
+    MAX_CONFIG_BYTES,
     decode_text,
     is_low_signal_empty,
     now_ms,
@@ -44,11 +46,14 @@ from rm_plugin_sdk import (  # noqa: E402
 PLUGIN_ID = "rawmemory-connector-obsidian"
 SOURCE_NS = "notes.obsidian"
 DEFAULT_PRIVACY = "shareable"
-MAX_OBSIDIAN_CONFIG_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_OBSIDIAN_CONFIG_BYTES = 2 * 1024 * 1024
 PARSER_VERSION = 3
 MAX_CHECKPOINT_ENTRIES = 50000
 MAX_INVENTORY_FILES = 50000
 IDLE_VERIFY_SLICE = 16
+LEGACY_BODY_CHARS = 120000
+# Stop before reading the next note, allowing one bounded event past this watermark.
+STAGED_PAYLOAD_BYTES = 8 * 1024 * 1024
 DEFAULT_SCAN_TIMEOUT_S = 8.0
 MIN_SCAN_TIMEOUT_S = 1.0
 MAX_SCAN_TIMEOUT_S = 30.0
@@ -307,12 +312,58 @@ SF_DATALESS = 0x40000000  # macOS APFS / FileProvider cloud-evicted placeholder
 
 
 def is_cloud_dataless(st: os.stat_result) -> bool:
-    """Detect macOS iCloud / FileProvider evicted placeholder files whose read blocks."""
-    if getattr(st, "st_flags", 0) & SF_DATALESS:
-        return True
-    if st.st_size > 0 and getattr(st, "st_blocks", 1) == 0:
-        return True
-    return False
+    """Treat sparse files as unreadable, but never use block count to authorize downloads."""
+    return bool(getattr(st, "st_flags", 0) & SF_DATALESS) or (st.st_size > 0 and getattr(st, "st_blocks", 1) == 0)
+
+
+def _excluded(rel: Path, excluded: set) -> bool:
+    parts = [part.casefold() for part in rel.parts]
+    return (rel.is_absolute() or any(part.startswith(".") or part in excluded for part in parts)
+            or any("/".join(parts[:i]) in excluded for i in range(1, len(parts) + 1)))
+
+
+def _request_downloads(rt, candidates, previous, excluded):
+    """At most three requests, no waiting for materialization. Recheck every path in place."""
+    now = now_ms()
+    previous = previous if isinstance(previous, dict) else {}
+    attempted = {}
+    queue = []
+    for mtime, size, root, rel in candidates:
+        key = sha256_text(f"{root}/{rel}:{mtime}:{size}")
+        last = previous.get(key)
+        if type(last) is int and 0 < last <= now:
+            attempted[key] = last
+            if now - last < 1800000:
+                continue
+        queue.append((attempted.get(key, 0), -mtime, key, size, root, rel))
+    requested = failed = 0
+    # Failed or slow requests must not starve later notes after the cooldown.
+    for _, neg_mtime, key, size, root, rel in sorted(queue):
+        if requested + failed >= 3:
+            break
+        if _excluded(Path(rel), excluded) or not rel.lower().endswith(".md"):
+            continue
+        if sys.platform != "darwin":
+            failed += 1
+            break
+        rt.ensure_active()
+        path = root / rel
+        try:
+            if path.resolve(strict=True) != path:
+                continue
+            st = path.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not (getattr(st, "st_flags", 0) & SF_DATALESS)
+                    or not 0 < size <= 2 * 1024 * 1024 or (-neg_mtime, size) != (st.st_mtime_ns, st.st_size)):
+                continue
+        except (OSError, RuntimeError):
+            continue
+        attempted[key] = now
+        rc, _, _ = run_cmd_safe(["/usr/bin/brctl", "download", "--", str(path)], timeout_s=2)
+        if rc == 0:
+            requested += 1
+        else:
+            failed += 1
+    return dict(sorted(attempted.items(), key=lambda pair: -pair[1])[:4096]), requested, failed
 
 
 def scan_vault_inventory_direct(
@@ -324,11 +375,18 @@ def scan_vault_inventory_direct(
     if vault_dir.is_symlink() or not vault_dir.is_dir():
         return {"files": [], "dataless": 0, "total_md": 0}
     collected: List[Tuple[int, int, str]] = []
-    dataless_count = 0
+    dataless = []
+    sparse = 0
+    errors = 0
+    def on_error(_exc):
+        nonlocal errors
+        errors += 1
+    excluded = {name.casefold().strip("/") for name in exclude_folders}
     total_md = 0
-    for dirpath, dirnames, filenames in os.walk(str(vault_dir), followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(str(vault_dir), followlinks=False, onerror=on_error):
+        parent = Path(dirpath).relative_to(vault_dir)
         dirnames[:] = sorted(
-            d for d in dirnames if d not in exclude_folders and not d.startswith(".")
+            d for d in dirnames if not _excluded(parent / d, excluded)
         )
         for fname in filenames:
             if not fname.lower().endswith(".md") or fname.startswith("."):
@@ -337,22 +395,26 @@ def scan_vault_inventory_direct(
             try:
                 st = full.lstat()
             except OSError:
+                errors += 1
                 continue
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 continue
             total_md += 1
-            if is_cloud_dataless(st):
-                dataless_count += 1
-                continue
             if st.st_size == 0 or st.st_size > 2 * 1024 * 1024:
                 continue
             rel = full.relative_to(vault_dir).as_posix()
             mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
-            collected.append((int(mtime_ns), int(st.st_size), rel))
+            target = dataless if is_cloud_dataless(st) else collected
+            if target is dataless and not (getattr(st, "st_flags", 0) & SF_DATALESS):
+                sparse += 1
+            target.append((int(mtime_ns), int(st.st_size), rel))
     collected.sort(key=lambda item: (-item[0], item[2]))
     return {
         "files": collected[:max_inventory],
-        "dataless": dataless_count,
+        "dataless": len(dataless),
+        "sparse": sparse,
+        "placeholders": dataless[:max_inventory],
+        "incomplete": bool(errors or max(len(collected), len(dataless)) > max_inventory),
         "total_md": total_md,
     }
 
@@ -420,7 +482,7 @@ def scan_vault_inventory_isolated(
     exclude_folders: set,
     timeout_s: float = DEFAULT_SCAN_TIMEOUT_S,
     max_inventory: int = MAX_INVENTORY_FILES,
-) -> Tuple[List[Tuple[int, int, str]], int, Optional[str]]:
+) -> Tuple[List[Tuple[int, int, str]], Union[int, dict], Optional[str]]:
     """Scan a single vault's full lightweight stat inventory in an isolated child process."""
     rc, stdout, _ = run_cmd_safe(
         [
@@ -428,29 +490,39 @@ def scan_vault_inventory_isolated(
             str(Path(__file__).resolve()),
             "--scan-inventory",
             str(vault_dir),
-            f"--exclude={','.join(sorted(exclude_folders))}",
+            "--excluded-json",
+            json.dumps(sorted(exclude_folders)),
             "--max-files",
             str(max_inventory),
         ],
         timeout_s=timeout_s,
     )
     if rc == 124:
-        return [], 0, "vault_scan_timeout (疑似受 macOS TCC 权限或 iCloud 云端占位阻塞，已自动跳过以保障其余 Vault 同步)"
+        return [], 0, "vault_scan_timeout"
     if rc != 0:
         return [], 0, f"vault_scan_skipped(rc={rc})"
     try:
-        payload = json.loads(stdout.strip() or "{}")
+        payload = json.loads(stdout)
         if not isinstance(payload, dict):
-            return [], 0, "vault_scan_parse_error"
-        raw_files = payload.get("files") or []
-        rows = [
-            (int(r[0]), int(r[1]), str(r[2]))
-            for r in raw_files
-            if isinstance(r, list) and len(r) == 3
-        ]
-        dataless = int(payload.get("dataless") or 0)
-        return rows, dataless, None
-    except (ValueError, TypeError):
+            raise ValueError
+        legacy = "placeholders" not in payload and "incomplete" not in payload
+        if legacy:
+            payload.update(placeholders=[], incomplete=False)
+        excluded = {name.casefold().strip("/") for name in exclude_folders}
+        for field in ("files", "placeholders"):
+            for mtime, size, rel in payload[field]:
+                if (type(mtime) is not int or type(size) is not int or not 0 < size <= 2 * 1024 * 1024
+                        or not isinstance(rel, str) or not rel.lower().endswith(".md")
+                        or _excluded(Path(rel).parent, excluded) or Path(rel).name.startswith(".")):
+                    raise ValueError
+        if type(payload["dataless"]) is not int or type(payload["incomplete"]) is not bool:
+            raise ValueError
+        sparse = payload.get("sparse", 0)
+        if type(sparse) is not int or not 0 <= sparse <= payload["dataless"]:
+            raise ValueError
+        # Older workers can report counts but cannot authorize downloads.
+        return payload["files"], payload["dataless"] if legacy else payload, None
+    except (KeyError, ValueError, TypeError):
         return [], 0, "vault_scan_parse_error"
 
 
@@ -576,27 +648,31 @@ def build_note_event(
     rel: str,
     *,
     identity: Optional[str] = None,
+    expected: Optional[Tuple[int, int]] = None,
 ) -> Optional[Dict[str, Any]]:
     md_path = vault_dir / rel
     try:
         if vault_dir.is_symlink() or Path(rel).is_absolute() or ".." in Path(rel).parts:
-            return None
+            raise OSError
         if md_path.resolve(strict=True) != vault_dir.resolve(strict=True) / rel:
-            return None
+            raise OSError
         st = md_path.lstat()
-        if not stat.S_ISREG(st.st_mode) or is_cloud_dataless(st) or st.st_size > 2 * 1024 * 1024:
-            return None
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or is_cloud_dataless(st)
+                or st.st_size > 2 * 1024 * 1024 or (expected and expected != (st.st_mtime_ns, st.st_size))):
+            raise OSError
         fd = os.open(md_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
             current = os.fstat(handle.fileno())
-            if not os.path.samestat(current, st) or not stat.S_ISREG(current.st_mode):
-                return None
+            if not os.path.samestat(current, st) or not stat.S_ISREG(current.st_mode) or is_cloud_dataless(current):
+                raise OSError
             raw = handle.read(2 * 1024 * 1024 + 1)
-            if len(raw) != st.st_size:
-                return None
+            after = os.fstat(handle.fileno())
+            if (len(raw) != st.st_size or st.st_mtime_ns != after.st_mtime_ns
+                    or st.st_ctime_ns != after.st_ctime_ns or not os.path.samestat(after, md_path.lstat())):
+                raise OSError
             raw_text = decode_text(raw)
     except (OSError, RuntimeError, ValueError):
-        return None
+        raise OSError("note_not_stable") from None
     if not raw_text.strip():
         return None
 
@@ -709,31 +785,44 @@ def _prune_checkpoint_maps(
     return seen_mtimes, seen_sizes, seen_hashes, seen_skipped
 
 
+
+class SelectedRuntime(PluginRuntime):
+    """Keep the independent SDK's privacy handling and recheck scope during this run."""
+    _selection = None
+
+    def load_config(self, defaults):
+        self._selection = read_state(self.config_path, max_bytes=MAX_CONFIG_BYTES)
+        config = super().load_config(defaults)
+        self.ensure_active()
+        return config
+
+    def ensure_active(self):
+        super().ensure_active()
+        if self._selection is not None:
+            if self._selection != read_state(self.config_path, max_bytes=MAX_CONFIG_BYTES):
+                raise RuntimeError("Connector selection changed")
+            state = read_state(self.data_dir / "plugins" / "plugins_state.json")
+            if state and state.get("enabled", {}).get(self.plugin_id) is not True:
+                raise RuntimeError("Connector disabled")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--scan-vault", default=None)
     parser.add_argument("--scan-inventory", default=None)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--exclude", default="")
+    parser.add_argument("--excluded-json", default="[]")
     parser.add_argument("--max-files", type=int, default=500)
     args, _ = parser.parse_known_args()
 
     if args.scan_inventory:
-        excl = set(parse_csv_list(args.exclude)) | DEFAULT_EXCLUDES
+        excl = set(parse_csv_list(args.exclude)) | set(json.loads(args.excluded_json)) | DEFAULT_EXCLUDES
         root = Path(args.scan_inventory)
         if root.is_symlink() or not root.is_dir() or not os.access(root, os.R_OK | os.X_OK):
             return 2
         inv = scan_vault_inventory_direct(root, excl, max(1, min(MAX_INVENTORY_FILES, args.max_files)))
-        print(
-            json.dumps(
-                {
-                    "files": [[m, sz, r] for m, sz, r in inv["files"]],
-                    "dataless": inv["dataless"],
-                    "total_md": inv["total_md"],
-                },
-                ensure_ascii=False,
-            )
-        )
+        print(json.dumps(inv))
         return 0
 
     if args.scan_vault:
@@ -746,7 +835,7 @@ def main() -> int:
         return 0
 
     t0 = time.monotonic()
-    rt = PluginRuntime(PLUGIN_ID, SOURCE_NS, DEFAULT_PRIVACY)
+    rt = SelectedRuntime(PLUGIN_ID, SOURCE_NS, DEFAULT_PRIVACY)
     cfg = rt.load_config(
         {
             "vault_paths": [],
@@ -772,14 +861,22 @@ def main() -> int:
     seen_sizes: Dict[str, int] = dict(ckpt.get("seen_sizes") or {}) if isinstance(ckpt.get("seen_sizes"), dict) else {}
     seen_hashes: Dict[str, str] = dict(ckpt.get("seen_hashes") or {}) if isinstance(ckpt.get("seen_hashes"), dict) else {}
     seen_skipped: Dict[str, int] = dict(ckpt.get("seen_skipped") or {}) if isinstance(ckpt.get("seen_skipped"), dict) else {}
+    # The old checkpoint can prove a file was seen but not that its tail was saved.
+    # Leave unselected, inaccessible and unacknowledged entries eligible on a later run.
+    checked = ckpt.get("full_body_checked", [])
+    if not isinstance(checked, list) or any(not isinstance(k, str) for k in checked):
+        raise RuntimeError("Invalid full body checkpoint")
+    full_body_checked = set(checked)
     if not rt.is_fixture_mode and ckpt.get("parser_version") != PARSER_VERSION:
         # Re-evaluate notes once on parser/metadata upgrade without duplicating unchanged hashes.
         seen_mtimes.clear()
         seen_sizes.clear()
         seen_skipped.clear()
+        full_body_checked.clear()
 
     identities: Dict[Path, str] = {}
     dirty_candidates: List[Tuple[int, int, str, Path, str, str]] = []
+    recheck_candidates = []
     verify_candidates: List[Tuple[int, int, str, Path, str, str]] = []
     verify_pages: Dict[Path, Tuple[str, int, int, int]] = {}
     notes_msg: List[str] = []
@@ -788,13 +885,26 @@ def main() -> int:
     if type(turn) is not int or turn < 0:
         turn = 0
 
+    limits: List[str] = []
+    inventory_known = True
     total_inventory = 0
     total_dataless = 0
+    total_sparse = 0
     dataless_only_vaults = 0
+    downloads = []
+    download_roots = set()
+    download_state, requested, failed = {}, 0, 0
+    read_errors = 0
+    verified = 0
 
     if rt.is_fixture_mode:
         inv = scan_vault_inventory_direct(rt.fixture_dir, exclude, max_files)
         total_inventory = len(inv["files"])
+        total_dataless = inv["dataless"]
+        total_sparse = inv.get("sparse", 0)
+        inventory_known = not inv.get("incomplete", False)
+        if not inventory_known:
+            limits.append("partial")
         for mtime_ns, size, rel in inv["files"]:
             sid = f"obsidian:{sha256_text(f'demo-vault:{rel}')[:32]}"
             dirty_candidates.append((mtime_ns, size, "demo-vault", rt.fixture_dir, rel, sid))
@@ -807,6 +917,21 @@ def main() -> int:
         configured = parse_csv_list(selected)
         if selected and not configured:
             raise RuntimeError("Empty vault selection")
+        approved = cfg.get("download_vault_paths", [])
+        if not isinstance(approved, list) or any(
+            not isinstance(v, str) or not v.strip() or v not in configured for v in approved
+        ):
+            rt.emit_summary(status="degraded", notes=["invalid_download_vault_selection"])
+            return 0
+        for raw in approved:
+            vdir = Path(raw).expanduser()
+            if (not vdir.is_absolute() or ".." in vdir.parts or len(vdir.parts) < 3
+                    or vdir in (Path.home(), rt.data_dir) or rt.data_dir in vdir.parents
+                    or vdir in Path.home().parents or vdir.resolve() != vdir
+                    or any(part.startswith(".") for part in vdir.parts)):
+                rt.emit_summary(status="degraded", notes=["invalid_download_vault_selection"])
+                return 0
+            download_roots.add(str(vdir))
         vaults = discover_vaults(configured)
         if not vaults:
             rt.emit_summary(
@@ -830,18 +955,33 @@ def main() -> int:
         for vname, vdir in vaults:
             if time.monotonic() - t0 > scan_budget_s:
                 degraded = True
+                inventory_known = False
+                limits.append("time_budget")
                 notes_msg.append("scan_time_budget_reached")
                 break
             key = sha256_text(identities[vdir])
-            rows, dataless, warn = scan_vault_inventory_isolated(vdir, exclude, timeout_s=scan_timeout_s)
+            rt.ensure_active()
+            rows, inventory, warn = scan_vault_inventory_isolated(vdir, exclude, timeout_s=scan_timeout_s)
             if warn:
+                inventory_known = False
+                limits.append("time_budget" if warn == "vault_scan_timeout" else "unreadable")
                 skipped_vaults += 1
                 degraded = True
                 notes_msg.append(warn)
                 continue
+            if type(inventory) is int:
+                inventory = {"incomplete": False, "dataless": inventory, "placeholders": []}
+            if inventory["incomplete"]:
+                inventory_known = False
+                degraded = True
+                notes_msg.append("vault_inventory_incomplete")
+            dataless = inventory["dataless"]
+            if str(vdir) in download_roots:
+                downloads.extend((m, sz, vdir, rel) for m, sz, rel in inventory["placeholders"])
             ok_vaults += 1
             total_inventory += len(rows)
             total_dataless += dataless
+            total_sparse += inventory.get("sparse", 0)
             if not rows and dataless > 0:
                 dataless_only_vaults += 1
             identity = identities[vdir]
@@ -857,7 +997,12 @@ def main() -> int:
                     and (sid not in seen_sizes or seen_sizes.get(sid) == size)
                 )
                 is_known_skipped = seen_skipped.get(sid) == mtime_ns
-                if is_known_valid or is_known_skipped:
+                if (is_known_valid and not is_known_skipped and size > LEGACY_BODY_CHARS
+                        and sid not in full_body_checked):
+                    # Byte length is only a cheap upper bound. Compare the full normalized
+                    # hash before posting, so large multibyte files are not replayed.
+                    recheck_candidates.append((mtime_ns, size, vname, vdir, rel, sid))
+                elif is_known_valid or is_known_skipped:
                     unchanged_rows.append((mtime_ns, size, rel, sid))
                 else:
                     dirty_candidates.append((mtime_ns, size, vname, vdir, rel, sid))
@@ -874,41 +1019,50 @@ def main() -> int:
             else:
                 offsets[key] = 0
 
+        dirty_candidates.extend(recheck_candidates)
         notes_msg.append(
             f"vaults_ok={ok_vaults}, vaults_skipped={skipped_vaults}, "
             f"total_discovered={total_inventory}, dirty_candidates={len(dirty_candidates)}"
             + (f", dataless_skipped={total_dataless}" if total_dataless > 0 else "")
         )
-        if dataless_only_vaults > 0:
-            if total_inventory == 0:
-                degraded = True
-            notes_msg.append(
-                f"icloud_dataless_only_vaults={dataless_only_vaults} "
-                f"({total_dataless} 篇 iCloud 云端占位笔记未下载到本地，已安全跳过以防阻塞)"
-            )
+        if total_dataless:
+            notes_msg.append(f"icloud_dataless_only_vaults={dataless_only_vaults}")
 
     events: List[Dict[str, Any]] = []
+    staged_bytes = 0
     skipped_unchanged = 0
     skipped_empty = 0
     verify_consumed: Dict[Path, int] = {}
 
     # Always process Priority 1 (new / modified / unindexed) candidates first
     for mtime_ns, size, vname, vdir, rel, sid in dirty_candidates:
-        if len(events) >= max_files:
+        if len(events) >= max_files or staged_bytes >= STAGED_PAYLOAD_BYTES:
+            degraded = True
+            limits.append("pagination")
+            notes_msg.append("vault_delivery_pending")
             break
         if not rt.is_fixture_mode and time.monotonic() - t0 > ingest_budget_s:
             degraded = True
+            limits.append("time_budget")
             notes_msg.append("ingest_time_budget_reached (再次点击同步将继续增量补齐剩余笔记)")
             break
         identity = identities.get(vdir, vname)
         mtime = mtime_ns / 1_000_000_000.0
-        ev = build_note_event(rt, mtime, vname, vdir, rel, identity=identity)
+        try:
+            ev = build_note_event(rt, mtime, vname, vdir, rel, identity=identity, expected=(mtime_ns, size))
+        except OSError:
+            read_errors += 1
+            continue
         if ev is None:
             skipped_empty += 1
             if not rt.is_fixture_mode:
                 seen_skipped[sid] = mtime_ns
             continue
         ev_hash = str((ev.get("provenance") or {}).get("content_hash") or "")
+        if size > LEGACY_BODY_CHARS and rt.max_body_chars >= 2 * 1024 * 1024:
+            full_body_checked.add(sid)
+        else:
+            full_body_checked.discard(sid)
         if not rt.is_fixture_mode and ev_hash and seen_hashes.get(sid) == ev_hash:
             seen_mtimes[sid] = mtime_ns
             seen_sizes[sid] = size
@@ -916,6 +1070,7 @@ def main() -> int:
             skipped_unchanged += 1
             continue
         events.append(ev)
+        staged_bytes += len(json.dumps(ev, ensure_ascii=False).encode("utf-8"))
         seen_mtimes[sid] = mtime_ns
         seen_sizes[sid] = size
         seen_skipped.pop(sid, None)
@@ -923,32 +1078,57 @@ def main() -> int:
             seen_hashes[sid] = ev_hash
 
     # Only run lightweight Priority 2 rolling hash verification when we still have budget & time
-    if not rt.is_fixture_mode and not degraded and len(events) < max_files and not dirty_candidates:
+    if not rt.is_fixture_mode and len(events) < max_files and not dirty_candidates:
         for mtime_ns, size, vname, vdir, rel, sid in verify_candidates:
-            if len(events) >= max_files or time.monotonic() - t0 > verify_budget_s:
+            if (len(events) >= min(max_files, IDLE_VERIFY_SLICE)
+                    or staged_bytes >= STAGED_PAYLOAD_BYTES or time.monotonic() - t0 > verify_budget_s):
                 break
             verify_consumed[vdir] = verify_consumed.get(vdir, 0) + 1
             identity = identities.get(vdir, vname)
             mtime = mtime_ns / 1_000_000_000.0
-            ev = build_note_event(rt, mtime, vname, vdir, rel, identity=identity)
+            try:
+                ev = build_note_event(rt, mtime, vname, vdir, rel, identity=identity, expected=(mtime_ns, size))
+            except OSError:
+                read_errors += 1
+                continue
             if ev is None:
                 seen_skipped[sid] = mtime_ns
                 skipped_empty += 1
                 continue
             ev_hash = str((ev.get("provenance") or {}).get("content_hash") or "")
+            if size > LEGACY_BODY_CHARS and rt.max_body_chars >= 2 * 1024 * 1024:
+                full_body_checked.add(sid)
+            else:
+                full_body_checked.discard(sid)
             if ev_hash and seen_hashes.get(sid) == ev_hash:
-                seen_mtimes[sid] = mtime_ns
-                seen_sizes[sid] = size
-                skipped_unchanged += 1
-                continue
+                # A checkpoint alone cannot prove delivery after a Hub rebuild.
+                # Reconcile the small rolling slice via idempotent Hub ingest.
+                # The Hub honors tombstones and existing audience restrictions.
+                verified += 1
+                if cfg.get("reconcile_resident") is not True:
+                    skipped_unchanged += 1
+                    continue
             events.append(ev)
+            staged_bytes += len(json.dumps(ev, ensure_ascii=False).encode("utf-8"))
             seen_mtimes[sid] = mtime_ns
             seen_sizes[sid] = size
+            seen_skipped.pop(sid, None)
             if ev_hash:
                 seen_hashes[sid] = ev_hash
 
     ingest = rt.post_events(events, chunk_size=40, timeout_s=15.0)
     if not rt.is_fixture_mode:
+        if read_errors:
+            notes_msg.append(f"vault_read_pending={read_errors}")
+            degraded = True
+        if total_dataless:
+            degraded = True
+            if downloads:
+                download_state, requested, failed = _request_downloads(
+                    rt, downloads, ckpt.get("download_attempts"), {name.casefold().strip("/") for name in exclude}
+                )
+                notes_msg.append(f"download_requested={requested}, download_failed={failed}")
+        rt.ensure_active()
         seen_mtimes, seen_sizes, seen_hashes, seen_skipped = _prune_checkpoint_maps(
             seen_mtimes, seen_sizes, seen_hashes, seen_skipped
         )
@@ -966,20 +1146,47 @@ def main() -> int:
                 "seen_sizes": seen_sizes,
                 "seen_hashes": seen_hashes,
                 "seen_skipped": seen_skipped,
+                "full_body_checked": sorted(full_body_checked.intersection(seen_hashes)),
                 "parser_version": PARSER_VERSION,
                 "offsets": offsets,
                 "bindings": bindings,
                 "next_vault": turn,
+                "download_attempts": download_state,
             }
         )
+
+    # Dirty delivery and idle verification are mutually exclusive. A download
+    # request never counts as a read. A skipped vault has no known denominator.
+    read = len(events) + skipped_unchanged + skipped_empty
+    counts = {
+        "read": read, "parsed": read - skipped_empty,
+        "filtered": skipped_empty + skipped_unchanged, "failed": read_errors,
+    }
+    if inventory_known:
+        counts["discovered"] = total_inventory + total_dataless
+    if inventory_known or total_dataless:
+        counts["unavailable"] = total_dataless
+    if total_dataless > total_sparse:
+        limits.append("cloud_placeholder")
+    if read_errors or total_sparse:
+        limits.append("unreadable")
+    if dirty_candidates:
+        counts["pending"] = len(dirty_candidates) - read - read_errors
 
     rt.emit_summary(
         status="degraded" if degraded else "ok",
         ingest=ingest,
+        capture_counts=counts,
+        capture_limits=limits,
         notes=notes_msg,
         extra={
             "skipped_unchanged": skipped_unchanged,
             "skipped_empty": skipped_empty,
+            "resident": total_inventory,
+            "rechecked": verified,
+            "read_errors": read_errors,
+            "download_requested": requested,
+            "download_failed": failed,
             "dataless_skipped": total_dataless,
             "dirty_candidates": len(dirty_candidates),
             "elapsed_s": round(time.monotonic() - t0, 2),

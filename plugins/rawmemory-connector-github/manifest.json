@@ -2,13 +2,13 @@
   "schema_version": 2,
   "id": "rawmemory-connector-github",
   "name": "GitHub 开发活动连接器",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connectors/tree/main/plugins/rawmemory-connector-github",
   "repository": "https://github.com/BENZEMA216/rawmemory-connectors",
   "description": "复用本机已登录的官方 gh CLI，只读同步 Pull Requests（含 Draft/Merged 生命周期）、Issues、近期 Commits、Workflow/CI Runs、Releases 与 Starred 仓库到 dev.github，零硬编码 Token。",
-  "disclaimer": "本插件为社区维护的只读连接器，仅通过用户自行登录的官方 GitHub CLI (`gh`) 读取公开与用户已授权数据，不保存任何 PAT 或密钥，与 GitHub Inc. 无官方关联。",
+  "disclaimer": "本插件为社区维护的只读连接器，仅通过用户自行登录的官方 GitHub CLI (`gh`) 读取公开与用户已授权数据，不保存任何 PAT 或密钥，与 GitHub Inc. 无官方关联。另选的提交历史仓库包括该仓库默认分支全体作者近 30 天的提交。",
   "source_namespace": "dev.github",
   "icon": "code",
   "default_privacy": "shareable",
@@ -37,6 +37,14 @@
     "win32"
   ],
   "settings_schema": [
+    {
+      "key": "expected_user_id",
+      "type": "string",
+      "label": "指定 GitHub 用户 ID（可选）",
+      "description": "用 gh api user --jq .id 查看本机账号的数字 ID。填写后，同步前和提交前都要核对账号。留空跟随 gh 当前账号。",
+      "default": "",
+      "group": "同步范围"
+    },
     {
       "key": "sync_prs",
       "type": "boolean",
@@ -116,6 +124,14 @@
       "description": "每类活动单次拉取条数上限（默认 30，最大 100）。",
       "default": "30",
       "group": "性能控制"
+    },
+    {
+      "key": "commit_repos",
+      "type": "string_list",
+      "label": "默认分支所有作者的近期提交（可选）",
+      "description": "每行一个 owner/repo，最多 8 个。单独启用近 30 天补采，不使用活跃仓库发现。",
+      "default": [],
+      "group": "同步范围"
     }
   ],
   "actions": [

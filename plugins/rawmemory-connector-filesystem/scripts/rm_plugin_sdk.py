@@ -766,6 +766,131 @@ def fully_acknowledged(receipt: Any, count: int) -> bool:
     return all(type(n) is int and n >= 0 for n in amounts) and sum(amounts) == count
 
 
+_RECEIPT_ACK = ("submitted", "created", "updated", "existing", "deleted_skipped")
+_RECEIPT_COUNTS = (
+    "discovered", "read", "parsed", "filtered", "pending", "failed", "excluded", "unavailable", "truncated",
+)
+_RECEIPT_LIMITS = (
+    "source_cap", "cloud_placeholder", "pagination", "unreadable", "time_budget", "partial", "content_truncated",
+)
+
+
+def _capture_receipt(status, ingest, scope, counts, limits):
+    """Summarize one acknowledged sync, never certify a population or echo upstream data."""
+    if (status not in ("ok", "degraded") or scope not in ("incremental", "sample", "snapshot")
+            or not isinstance(ingest, dict) or not all(k in ingest for k in _RECEIPT_ACK)
+            or not fully_acknowledged(ingest, ingest["submitted"])):
+        return None
+    result = {"schema": "capture-receipt-v1", "scope": scope, **{k: ingest[k] for k in _RECEIPT_ACK}}
+    for name in _RECEIPT_COUNTS:
+        if name in counts:
+            if type(counts[name]) is not int or counts[name] < 0:
+                return None
+            result[name] = counts[name]
+    stages = [result[k] for k in ("discovered", "read", "parsed") if k in result]
+    if stages != sorted(stages, reverse=True):
+        return None
+    if status == "degraded":
+        limits.append("partial")
+    if result.get("truncated"):
+        limits.append("content_truncated")
+    if any(v not in _RECEIPT_LIMITS for v in limits):
+        return None
+    if limits:
+        result["limits"] = [v for v in _RECEIPT_LIMITS if v in limits]
+    return result
+
+
+def build_capture_reference(
+    *, source: str, connector: str, since_ms: int, through_ms: int, snapshot_ms: int,
+    total: int, items: Iterable[Dict[str, Any]], complete: bool = False,
+) -> Dict[str, Any]:
+    """Build a local capture-reference-v1 from an independent, authorized source inventory.
+
+    Supply the same native identity used by provenance.source_id and exact selected fields.
+    Never derive this inventory from submitted events or an index. Keep it out of sync output.
+    The caller alone can attest to an exhaustive enumeration of the closed time interval.
+    """
+    def valid_name(value, limit):
+        return isinstance(value, str) and 0 < len(value) <= limit and value.strip() == value
+
+    if (not valid_name(source, 100) or source.partition(".")[0] == "vault"
+            or not re.fullmatch(r"[a-z][a-z0-9_-]*(?:[.][a-z][a-z0-9_-]*)*", source)
+            or not valid_name(connector, 256) or type(complete) is not bool
+            or any(type(n) is not int for n in (since_ms, through_ms, snapshot_ms, total))
+            or not 0 < since_ms <= through_ms <= snapshot_ms <= now_ms()
+            or through_ms - since_ms > 90 * 86400000 or not 0 <= total < 2**63):
+        raise ValueError("Invalid capture reference scope")
+    entries = []
+    keys = set()
+    for row in items:
+        if (len(entries) >= 100000 or not isinstance(row, dict)
+                or not isinstance(row.get("source_id"), str) or not row["source_id"].strip()):
+            raise ValueError("Invalid capture reference identity or size")
+        identity = json.dumps([source, connector, row["source_id"]], ensure_ascii=False, separators=(",", ":"))
+        key = hashlib.sha256(identity.encode()).hexdigest()
+        if key in keys:
+            raise ValueError("Duplicate capture reference identity")
+        keys.add(key)
+        state = row.get("state", "expected")
+        entry = {"key": key, "state": state}
+        if state in ("excluded", "withdrawn", "expired"):
+            if set(row) != {"source_id", "state"}:
+                raise ValueError("Restricted reference cannot carry fields")
+        elif state == "expected":
+            fields = {"body", "title", "window_title"}.intersection(row)
+            if (not fields or (source == "window") != ("window_title" in fields)
+                    or type(row.get("t_start")) is not int or not since_ms <= row["t_start"] <= through_ms
+                    or not valid_name(row.get("kind"), 100)
+                    or (row["kind"] in ("page_read", "chat_turn", "copy", "transcript_segment", "message")
+                        and "body" not in fields)
+                    or ("version" in row and not valid_name(row["version"], 256))
+                    or set(row) - fields - {"source_id", "state", "t_start", "kind", "version"}):
+                raise ValueError("Invalid expected reference fields")
+            entry.update({k: row[k] for k in ("kind", "t_start", "version") if k in row})
+            for field in sorted(fields):
+                if not isinstance(row[field], str) or not row[field].strip():
+                    raise ValueError("Empty capture reference field")
+                entry[field + "_sha256"] = hashlib.sha256(row[field].encode()).hexdigest()
+        else:
+            raise ValueError("Invalid capture reference state")
+        entries.append(entry)
+    if len(entries) > total or (complete and len(entries) != total):
+        raise ValueError("Inconsistent capture reference total")
+    doc = {
+        "schema": "capture-reference-v1", "source": source, "connector": connector,
+        "since_ms": since_ms, "through_ms": through_ms, "snapshot_ms": snapshot_ms,
+        "complete": complete, "total": total, "items": entries,
+    }
+    if len(json.dumps(doc, ensure_ascii=False).encode()) > 32 * 1024 * 1024:
+        raise ValueError("Capture reference exceeds the local audit limit")
+    return doc
+
+
+_BATCH_TARGET_BYTES = 2 * 1024 * 1024
+_MAX_POST_BYTES = 16 * 1024 * 1024
+
+
+def _delivery_batches(events, chunk_size):
+    """Keep a single native event intact. Count wire bytes including JSON escapes."""
+    prefix, suffix = b'{"events": [', b']}'
+    parts, batch = [], []
+    envelope = len(prefix) + len(suffix)
+    size = envelope
+    for event in events:
+        part = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        if len(part) + envelope > _MAX_POST_BYTES:
+            raise RuntimeError("Event exceeds the loopback request limit")
+        if batch and (len(batch) >= chunk_size or size + 2 + len(part) > _BATCH_TARGET_BYTES):
+            yield batch, prefix + b", ".join(parts) + suffix
+            parts, batch, size = [], [], envelope
+        size += len(part) + (2 if parts else 0)
+        parts.append(part)
+        batch.append(event)
+    if batch:
+        yield batch, prefix + b", ".join(parts) + suffix
+
+
 class PluginRuntime:
     """Execution context resolved from Raw Memory plugin environment variables."""
 
@@ -788,6 +913,11 @@ class PluginRuntime:
         self.state_dir = Path(configured_state).expanduser() if configured_state else self.data_dir / "plugins" / plugin_id
         self.checkpoint_path = self.state_dir / "checkpoint.json"
         self._undated: Dict[str, int] = {}
+        # Correlation only. Consume it before launching any provider subprocess.
+        run = os.environ.pop("RAW_MEMORY_CAPTURE_RUN", "")
+        self._capture_run = run if re.fullmatch(r"[0-9a-f]{32}", run) else ""
+        self._capture_paginated = False
+        self._capture_truncated = 0
         self.is_fixture_mode = os.environ.get("RAW_MEMORY_CONFORMANCE_FIXTURE", "").strip().lower() in {
             "1",
             "true",
@@ -805,7 +935,7 @@ class PluginRuntime:
             if isinstance(manifest, dict) and manifest.get("id") == plugin_id and manifest.get("schema_version") == 2:
                 self.max_body_chars = int(manifest.get("max_body_chars", 32768))
                 self.rate_cap = int(manifest.get("rate_cap_per_sync", 500))
-                if not (512 <= self.max_body_chars <= 262144 and 10 <= self.rate_cap <= 10000):
+                if not (512 <= self.max_body_chars <= 2 * 1024 * 1024 and 10 <= self.rate_cap <= 10000):
                     raise RuntimeError("Invalid context contract limits")
         self.ensure_active()
 
@@ -878,6 +1008,8 @@ class PluginRuntime:
         if len(events) <= self.rate_cap:
             return events, ""
 
+        self._capture_paginated = True
+
         def order(ev: Dict[str, Any]) -> str:
             ctx = ev.get("context") or {}
             state = str(ctx.get("status") or ctx.get("state") or "").casefold()
@@ -945,6 +1077,7 @@ class PluginRuntime:
             secret_redacted = True
         clean_text = redacted_text
         if len(clean_text) > self.max_body_chars:
+            self._capture_truncated += 1
             suffix = "\n...[truncated]"
             clean_text = clean_text[:self.max_body_chars - len(suffix)] + suffix
 
@@ -1120,16 +1253,16 @@ class PluginRuntime:
             raise RuntimeError("Invalid chunk size or per-sync event budget exceeded")
         url = _loopback_endpoint(self.workbench_url)
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
-        for i in range(0, len(events), chunk_size):
+        for batch, body in _delivery_batches(events, chunk_size):
             self.ensure_active()
-            batch = list(events[i : i + chunk_size])
-            body = json.dumps({"events": batch}, ensure_ascii=False).encode("utf-8")
             req = urllib.request.Request(
                 url,
                 data=body,
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
+            if self._capture_run:
+                req.add_unredirected_header("X-Raw-Memory-Run", self._capture_run)
             try:
                 with client.open(req, timeout=timeout_s) as resp:
                     if not 200 <= resp.status < 300:
@@ -1158,6 +1291,9 @@ class PluginRuntime:
         ingest: Optional[Dict[str, Any]] = None,
         notes: Optional[List[str]] = None,
         extra: Optional[Dict[str, Any]] = None,
+        capture_scope: str = "incremental",
+        capture_counts: Optional[Dict[str, int]] = None,
+        capture_limits: Sequence[str] = (),
     ) -> None:
         """Print concise structured JSON summary to stdout (never prints raw personal payloads)."""
         payload: Dict[str, Any] = {
@@ -1172,6 +1308,17 @@ class PluginRuntime:
             payload["notes"] = notes
         if extra:
             payload.update(extra)
+        # Reserved field. Only project known aggregate counters from a balanced acknowledgement.
+        payload.pop("capture_receipt", None)
+        counts = dict(capture_counts or {})
+        limits = list(capture_limits)
+        if self._capture_paginated:
+            limits.append("pagination")
+        if self._capture_truncated:
+            counts["truncated"] = self._capture_truncated
+        receipt = _capture_receipt(status, ingest, capture_scope, counts, limits)
+        if receipt is not None and payload.get("ingest") is ingest and payload["status"] == status:
+            payload["capture_receipt"] = receipt
         print(json.dumps(payload, ensure_ascii=False))
 
 
