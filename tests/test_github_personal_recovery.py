@@ -44,6 +44,46 @@ class RecoveryTests(unittest.TestCase):
     def prepare(self):
         return self.r.prepare(self.root, self.at, self.at + 999, get=self.get)
 
+    def test_incomplete_or_malformed_commit_page_fails_closed(self):
+        for changes in ({"incomplete_results": True}, {"items": None}, {"items": [{}]},
+                        {"items": [{"author": {"id": 7}, "commit": {"committer": {"date": self.date}}}]}):
+            def partial(args, body=None):
+                answer = self.get(args, body)
+                return answer if args[0] == "user" else dict(answer, **changes)
+
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(self.r.ref.Blocked, "incomplete_inventory"):
+                    self.r.prepare(self.root, self.at, self.at + 999, partial)
+        self.assertFalse(self.hub.list_raw())
+
+    def test_reference_accepts_only_verified_sibling_not_incomplete_leaf_or_parent(self):
+        next_date = "2026-01-01T00:00:01Z"
+
+        def split(args, body=None):
+            answer = self.get(args, body)
+            if args[0] == "user":
+                return answer
+            first = answer["items"][0]
+            second = dict(first, sha="c" * 40,
+                          commit=dict(first["commit"], committer=dict(date=next_date)))
+            if body.endswith(self.date + ".." + self.date):
+                return dict(answer, incomplete_results=True)
+            if body.endswith(next_date + ".." + next_date):
+                return dict(answer, items=[second])
+            # A rejected ancestor already contained the incomplete leaf's identity.
+            return dict(answer, items=[first, second], total_count=101)
+
+        end = self.at + 1999
+        doc, _ = self.r.ref.inventory(
+            {"sync_issues": False, "sync_prs": False}, self.at, end, split)
+        self.assertEqual(len(doc["items"]), 2)
+        plan = self.r.prepare(self.root, self.at, end, split, reference=doc)
+        self.assertEqual(plan.summary()["status"], "partial")
+        self.assertIn("incomplete_results", plan.summary()["limits"])
+        self.assertEqual(plan.summary()["missing"], 1)
+        event, = plan.events.values()
+        self.assertTrue(event["provenance"]["source_id"].endswith("c" * 12))
+
     def test_interrupted_batches_resume_without_duplicates(self):
         from unittest.mock import patch
 

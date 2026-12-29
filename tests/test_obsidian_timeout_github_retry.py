@@ -331,6 +331,30 @@ class TestGitHubBoundedTransientRetry(unittest.TestCase):
             self.assertEqual(final["since"], epoch+8)
             self.assertNotIn("demo/code", state.read_text())
 
+    def test_repo_page_cannot_replace_personal_search_checkpoint(self):
+        cfg = dict(sync_prs=False, sync_issues=False, sync_commits=True, sync_stars=False,
+                   sync_workflows=False, sync_releases=False, commit_repos=["demo/code"])
+        state = self.root / "state" / "checkpoint.json"
+        repo = [([], {"complete": "abc"}, ""), ([], None, "throttled")]
+
+        def fake(args, **_):
+            if args[1:3] == ["api", "user"]:
+                return 0, "4567", ""
+            self.assertEqual(args[:3], ["gh", "search", "commits"])
+            return 0, json.dumps(self._personal_rows(1700000000)), ""
+
+        with mock.patch.object(self.gh.shutil, "which", return_value="gh"), \
+                mock.patch.object(self.gh, "run_cmd_safe", side_effect=fake), \
+                mock.patch.object(self.gh, "_commit_page", side_effect=repo):
+            self._run_sync(**cfg)
+            first = json.loads(state.read_text())
+            self.assertIn("floor", first["personal_search"])
+            self.assertEqual(next(iter(first["commit_pages"].values())), {"complete": "abc"})
+            self._run_sync(**cfg)
+            after = json.loads(state.read_text())
+            self.assertEqual(after["personal_search"], first["personal_search"])
+            self.assertEqual(after["commit_pages"], first["commit_pages"])
+
     def test_personal_full_second_keeps_overlap_without_claiming_success(self):
         window = dict(account="owner", floor=123, since=123, until=125, head=125, fresh=False)
         for dates in ([123, 123], [125, 125]):
