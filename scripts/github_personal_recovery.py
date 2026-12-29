@@ -89,11 +89,19 @@ def _collect(cfg, start, end, get, reference=None):
         def capture(args, body=None):
             require(args[0] == "search/commits", "unexpected_endpoint")
             response = get(args, body)
+            if isinstance(response, dict) and response.get("incomplete_results") is True:
+                # Keep the split signal but never admit identities from an incomplete leaf,
+                # even if its parent response already supplied a matching payload.
+                return dict(response, items=[])
             if (isinstance(response, dict) and response.get("incomplete_results") is False
-                    and type(response.get("total_count")) is int and 0 <= response["total_count"] <= 100000):
+                    and type(response.get("total_count")) is int and 0 <= response["total_count"] <= 100000
+                    and isinstance(response.get("items"), list) and len(response["items"]) <= 100):
                 for row in response["items"]:
-                    item = ref._project("commits", row, account[0])
-                    entry = ref._entry(scope, item)
+                    try:
+                        item = ref._project("commits", row, account[0])
+                        entry = ref._entry(scope, item)
+                    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+                        raise ref.Blocked("invalid_response") from None
                     repo, sha = row["repository"]["full_name"], row["sha"]
                     require(all(p not in (".", "..") for p in repo.split("/")), "unsafe_repo")
                     # Only allow the canonical fields. Never copy URLs, alternate names or author email.
@@ -106,8 +114,10 @@ def _collect(cfg, start, end, get, reference=None):
 
         found, stats = ref._search("commits", scope, account, capture, [ref.MAX_SEARCH_REQUESTS], ranges)
         ranges = stats["leaves"]
-        rows = {k: rows[k] for k in found}
         limits.update(stats["limits"])
+        if found.keys() - rows.keys():
+            limits.add("incomplete_inventory")
+        rows = {k: rows[k] for k in found if k in rows}
         require(all(found[k][0] == v[0] for k, v in rows.items()), "incomplete_inventory")
         require(known is not None or (not limits and stats["total"] == len(rows)), "incomplete_inventory")
         require(ref._account(get, pin.strip()) == account, "account_changed")
